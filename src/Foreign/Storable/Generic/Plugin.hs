@@ -18,7 +18,10 @@ How to enable:
 {-# LANGUAGE CPP #-}
 module Foreign.Storable.Generic.Plugin (plugin) where
 
-#if   MIN_VERSION_GLASGOW_HASKELL(9,6,1,0)
+#if   MIN_VERSION_GLASGOW_HASKELL(9,14,2,0)
+import GHC.Core.Opt.Simplify.Env (SimplMode (sm_phase), SimplPhase (SimplPhase))
+import GHC.Core.Opt.Simplify (so_mode)
+#elif MIN_VERSION_GLASGOW_HASKELL(9,6,1,0)
 import GHC.Core.Opt.Simplify.Env (SimplMode (sm_phase))
 import GHC.Core.Opt.Simplify (so_mode)
 #endif
@@ -64,7 +67,11 @@ isPhase0 (CoreDoSimplify simpl_mode) = case sm_phase $ (so_mode simpl_mode) of
 #else
 isPhase0 (CoreDoSimplify iters simpl_mode) = case sm_phase $ simpl_mode of
 #endif
+#if MIN_VERSION_GLASGOW_HASKELL(9,14,2,0)
+    SimplPhase (Phase 0) -> True
+#else
     Phase 0 -> True
+#endif
     _       -> False
 isPhase0 _ = False
 
