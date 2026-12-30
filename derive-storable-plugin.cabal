@@ -57,6 +57,17 @@ benchmark plugin-benchmark
   if impl(ghc < 8.4)
     build-depends: text < 1.2.5.0
 
+test-suite handwritten-parity
+  type:                exitcode-stdio-1.0
+  hs-source-dirs:      test/Parity, benchmark
+  main-is:             Parity.hs
+  other-modules:       TestCases, TestCasesOptimized
+  build-depends:       base >= 4.10 && < 5, deepseq, derive-storable, derive-storable-plugin
+  default-language:    Haskell2010
+
+  if flag(sumtypes)
+    cpp-options: -DGSTORABLE_SUMTYPES
+
 test-suite c_alignment
   type:                exitcode-stdio-1.0
 
