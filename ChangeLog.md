@@ -1,5 +1,12 @@
 # Revision history for generic-storable-plugin
 
+## Unreleased
+
+* Support GHC 9.8 through 9.14, including the simplifier change in 9.14.2
+  ([PR #15](https://github.com/mkloczko/derive-storable-plugin/pull/15)).
+* Keep recursive helper groups in scope and give their local copies fresh
+  names to avoid duplicate symbols. Add client and Core regression tests.
+
 ## 0.2.3.7  -- 2023-05-07
 
 * Adding support for GHC 9.6.1 [thanks to TristanCacqueray](https://github.com/mkloczko/derive-storable-plugin/pull/12)
