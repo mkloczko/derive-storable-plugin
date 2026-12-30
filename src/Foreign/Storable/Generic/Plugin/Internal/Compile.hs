@@ -596,15 +596,13 @@ compileGStorableBind core_bind
 
 -- | Put the expression back into the unfolding core expr.
 replaceUnfoldingBind :: CoreBind -> CoreBind
-replaceUnfoldingBind b@(NonRec id expr)
+replaceUnfoldingBind b
     | NonRec id expr <- b
     , isId id
     , id_info <- idInfo id
-    , unfolding <- unfoldingInfo id_info
-    , _ <- uf_tmpl
+    , unfolding@CoreUnfolding{} <- unfoldingInfo id_info
     = NonRec (setIdInfo id $ setUnfoldingInfo id_info unfolding{uf_tmpl = expr} ) expr
-    | otherwise
-    = b
+    | otherwise = b
 
 
 -- | Lint a binding
