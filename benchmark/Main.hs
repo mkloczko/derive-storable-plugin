@@ -1,49 +1,37 @@
-{-#LANGUAGE TypeApplications #-}
-{-#LANGUAGE AllowAmbiguousTypes #-}
-{-#LANGUAGE ScopedTypeVariables #-}
-{-#LANGUAGE CPP #-}
+{-# LANGUAGE CPP #-}
 
 import Criterion.Main
 import Criterion.Types
 import TestCases
 import TestCasesOptimized
 import Foreign.Marshal.Alloc
-import Foreign.Marshal.Array (mallocArray, peekArray, pokeArray)
+import Foreign.Marshal.Utils (new)
 import Foreign.Ptr
 import Foreign.Storable
-import Foreign.Storable.Generic
-import Foreign.Storable.Generic.Internal
-
-import GHC.Generics (from, to)
-
-import GHC.Exts
+import Foreign.Storable.Generic ()
 
 import Control.DeepSeq
-import Data.Proxy
 
+-- Allocate outside the measured operation and use a valid tag for sum types.
+buffer :: IO (Ptr a) -> (Ptr a -> Benchmark) -> Benchmark
+#if MIN_VERSION_criterion(1,2,0)
+buffer setup = envWithCleanup setup free
+#else
+buffer = env
+#endif
 
-mallocFree :: forall a. (Storable a) => a -> IO ()
-mallocFree a = do
-    ptr <- mallocBytes $ (sizeOf a)
-    free ptr
+{-# INLINE peekBench #-}
+peekBench :: (Storable a, NFData a) => String -> a -> Benchmark
+peekBench name value =
+    buffer (new value) $ \ptr -> bench name $ nfIO (peek ptr)
 
-singularTests = 
---   [ bgroup "mallocfree" $ 
---      [ bgroup "Handwritten" $
---          [ bench "C1" $ nfIO (mallocFree c1hw_def)
---          , bench "C2" $ nfIO (mallocFree c2hw_def)
---          , bench "C3" $ nfIO (mallocFree c3hw_def)
---          , bench "C4" $ nfIO (mallocFree c4hw_def)
---          , bench "C5" $ nfIO (mallocFree c5hw_def)
---          ]
---      , bgroup "GStorable" $
---          [ bench "C1" $ nfIO (mallocFree c1_def)
---          , bench "C2" $ nfIO (mallocFree c2_def)
---          , bench "C3" $ nfIO (mallocFree c3_def)
---          , bench "C4" $ nfIO (mallocFree c4_def)
---          , bench "C5" $ nfIO (mallocFree c5_def)
---          ]
---      ]
+{-# INLINE pokeBench #-}
+pokeBench :: Storable a => String -> a -> Benchmark
+pokeBench name value =
+    buffer malloc $ \ptr -> bench name $ nfIO (poke ptr value)
+
+singularTests :: [Benchmark]
+singularTests =
    [ bgroup "sizeOf" $ 
        [ bgroup "Handwritten" $
            [ bench "C1" $ nf sizeOf c1hw_def
@@ -117,78 +105,75 @@ singularTests =
        ]
    , bgroup "peek" $
        [ bgroup "Handwritten" $
-           [ env (malloc @C1hw) $ \ptr -> bench "C1" $ nfIO (peek ptr)
-           , env (malloc @C2hw) $ \ptr -> bench "C2" $ nfIO (peek ptr)
-           , env (malloc @C3hw) $ \ptr -> bench "C3" $ nfIO (peek ptr)
-           , env (malloc @C4hw) $ \ptr -> bench "C4" $ nfIO (peek ptr)
-           , env (malloc @C5hw) $ \ptr -> bench "C5" $ nfIO (peek ptr)
+           [ peekBench "C1" c1hw_def
+           , peekBench "C2" c2hw_def
+           , peekBench "C3" c3hw_def
+           , peekBench "C4" c4hw_def
+           , peekBench "C5" c5hw_def
 #ifdef GSTORABLE_SUMTYPES
-           , env (malloc @S1hw) $ \ptr -> bench "S1" $ nfIO (peek ptr)
-           , env (malloc @S2hw) $ \ptr -> bench "S2" $ nfIO (peek ptr)
+           , peekBench "S1" s1hw_def
+           , peekBench "S2" s2hw_def
 #endif
            ]
        , bgroup "GStorable" $
-           [ env (malloc @C1  ) $ \ptr -> bench "C1" $ nfIO (peek ptr)
-           , env (malloc @C2  ) $ \ptr -> bench "C2" $ nfIO (peek ptr)
-           , env (malloc @C3  ) $ \ptr -> bench "C3" $ nfIO (peek ptr)
-           , env (malloc @C4  ) $ \ptr -> bench "C4" $ nfIO (peek ptr)
-           , env (malloc @C5  ) $ \ptr -> bench "C5" $ nfIO (peek ptr)
+           [ peekBench "C1" c1_def
+           , peekBench "C2" c2_def
+           , peekBench "C3" c3_def
+           , peekBench "C4" c4_def
+           , peekBench "C5" c5_def
 #ifdef GSTORABLE_SUMTYPES
-           , env (malloc @S1  ) $ \ptr -> bench "S1" $ nfIO (peek ptr)
-           , env (malloc @S2  ) $ \ptr -> bench "S2" $ nfIO (peek ptr)
+           , peekBench "S1" s1_def
+           , peekBench "S2" s2_def
 #endif
            ]
        , bgroup "Optimized" $
-           [ env (malloc @C1O ) $ \ptr -> bench "C1" $ nfIO ((gpeekByteOff ptr 0) :: IO C1O)
-           , env (malloc @C2O ) $ \ptr -> bench "C2" $ nfIO ((gpeekByteOff ptr 0) :: IO C2O)
-           , env (malloc @C3O ) $ \ptr -> bench "C3" $ nfIO (peek ptr)
-           , env (malloc @C4O ) $ \ptr -> bench "C4" $ nfIO (peek ptr)
-           , env (malloc @C5O ) $ \ptr -> bench "C5" $ nfIO (peek ptr)
+           [ peekBench "C1" c1o_def
+           , peekBench "C2" c2o_def
+           , peekBench "C3" c3o_def
+           , peekBench "C4" c4o_def
+           , peekBench "C5" c5o_def
 #ifdef GSTORABLE_SUMTYPES
-           , env (malloc @S1O ) $ \ptr -> bench "S1" $ nfIO (peek ptr)
-           , env (malloc @S2O ) $ \ptr -> bench "S2" $ nfIO (peek ptr)
+           , peekBench "S1" s1o_def
+           , peekBench "S2" s2o_def
 #endif
            ]
        ] 
   , bgroup "poke" $
       [ bgroup "Handwritten" $     
-          [ env malloc $ \ptr -> bench "C1" $ nfIO (poke ptr c1hw_def) 
-          , env malloc $ \ptr -> bench "C2" $ nfIO (poke ptr c2hw_def)
-          , env malloc $ \ptr -> bench "C3" $ nfIO (poke ptr c3hw_def)
-          , env malloc $ \ptr -> bench "C4" $ nfIO (poke ptr c4hw_def)
-          , env malloc $ \ptr -> bench "C5" $ nfIO (poke ptr c5hw_def)
+          [ pokeBench "C1" c1hw_def
+          , pokeBench "C2" c2hw_def
+          , pokeBench "C3" c3hw_def
+          , pokeBench "C4" c4hw_def
+          , pokeBench "C5" c5hw_def
 #ifdef GSTORABLE_SUMTYPES
-          , env malloc $ \ptr -> bench "S1" $ nfIO (poke ptr s1hw_def)
-          , env malloc $ \ptr -> bench "S2" $ nfIO (poke ptr s2hw_def)
+          , pokeBench "S1" s1hw_def
+          , pokeBench "S2" s2hw_def
 #endif
           ]
       , bgroup "GStorable" $
-          [ env malloc $ \ptr -> bench "C1" $ nfIO (poke ptr c1_def) 
-          , env malloc $ \ptr -> bench "C2" $ nfIO (poke ptr c2_def)
-          , env malloc $ \ptr -> bench "C3" $ nfIO (poke ptr c3_def)
-          , env malloc $ \ptr -> bench "C4" $ nfIO (poke ptr c4_def)
-          , env malloc $ \ptr -> bench "C5" $ nfIO (poke ptr c5_def)
+          [ pokeBench "C1" c1_def
+          , pokeBench "C2" c2_def
+          , pokeBench "C3" c3_def
+          , pokeBench "C4" c4_def
+          , pokeBench "C5" c5_def
 #ifdef GSTORABLE_SUMTYPES
-          , env malloc $ \ptr -> bench "S1" $ nfIO (poke ptr s1_def)
-          , env malloc $ \ptr -> bench "S2" $ nfIO (poke ptr s2_def)
+          , pokeBench "S1" s1_def
+          , pokeBench "S2" s2_def
 #endif
           ]
       , bgroup "Optimized" $
-          [ env malloc $ \ptr -> bench "C1" $ nfIO (poke ptr c1o_def) 
-          , env malloc $ \ptr -> bench "C2" $ nfIO (poke ptr c2o_def)
-          , env malloc $ \ptr -> bench "C3" $ nfIO (poke ptr c3o_def)
-          , env malloc $ \ptr -> bench "C4" $ nfIO (poke ptr c4o_def)
-          , env malloc $ \ptr -> bench "C5" $ nfIO (poke ptr c5o_def)
+          [ pokeBench "C1" c1o_def
+          , pokeBench "C2" c2o_def
+          , pokeBench "C3" c3o_def
+          , pokeBench "C4" c4o_def
+          , pokeBench "C5" c5o_def
 #ifdef GSTORABLE_SUMTYPES
-          , env malloc $ \ptr -> bench "S1" $ nfIO (poke ptr s1o_def)
-          , env malloc $ \ptr -> bench "S2" $ nfIO (poke ptr s2o_def)
+          , pokeBench "S1" s1o_def
+          , pokeBench "S2" s2o_def
 #endif
           ]
       ]
   ]
 
-
-
--- Our benchmark harness.
-main = defaultMain $ singularTests
-
+main :: IO ()
+main = defaultMain singularTests
