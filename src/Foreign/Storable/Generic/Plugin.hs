@@ -37,8 +37,11 @@ import Foreign.Storable.Generic.Plugin.Internal
 import Data.IORef
 import Data.List
 import Control.Monad (when)
+import Control.Monad.IO.Class (liftIO)
 
 import Foreign.Storable.Generic.Plugin.Internal.Error
+import Foreign.Storable.Generic.Plugin.Internal.Predicates (isGStorableMethodId)
+import Foreign.Storable.Generic.Plugin.Internal.Types (getGStorableType, hasGStorableConstraints)
 
 -- | The plugin itself.
 plugin :: Plugin
@@ -55,9 +58,13 @@ orderingPass :: Flags -> IORef [[Type]] -> CoreToDo
 orderingPass flags io_ref = CoreDoPluginPass "GStorable - type ordering"
                                 (groupTypes flags io_ref)
 
-substitutionPass :: Flags -> IORef [[Type]] -> CoreToDo
-substitutionPass flags io_ref = CoreDoPluginPass "GStorable - substitution"
-                                (gstorableSubstitution flags io_ref)
+substitutionPass :: Flags -> IORef [[Type]] -> IORef VarSet -> CoreToDo
+substitutionPass flags order deferred = CoreDoPluginPass "GStorable - substitution" $ \guts -> do
+    result <- gstorableSubstitution flags order guts
+    methods <- liftIO $ readIORef deferred
+    let restore i | i `elemVarSet` methods = setInlineActivation i AlwaysActive
+                  | otherwise = i
+    return (mapTopBinders restore result)
 
 -- | Checks whether the core pass is a simplifier phase 0.
 isPhase0 :: CoreToDo
@@ -101,14 +108,48 @@ parseOpts :: [CommandLineOption] -> Flags
 parseOpts opts = foldl' setOpts defFlags opts
 
 
+mapTopBinders :: (Id -> Id) -> ModGuts -> ModGuts
+mapTopBinders f guts = guts {mg_binds = map prepare (mg_binds guts)}
+  where
+    prepare (NonRec i e) = NonRec (f i) e
+    prepare (Rec pairs) = Rec [(f i, e) | (i, e) <- pairs]
+
+-- The defaults have INLINE pragmas. Without this early pass the initial
+-- simplifier copies the generic bodies into same-module callers long
+-- before substitution. Only defer always-active concrete methods. Keep
+-- their identities so we can restore precisely those pragmas afterwards.
+deferInlining :: IORef VarSet -> CoreToDo
+deferInlining deferred = CoreDoPluginPass "GStorable - defer inlining" $ \guts -> do
+    let methods = mkVarSet [i | i <- bindersOfBinds (mg_binds guts), eligible i]
+        delay i | i `elemVarSet` methods = setInlineActivation i NeverActive
+                | otherwise = i
+    liftIO $ writeIORef deferred methods
+    return (mapTopBinders (delay . clearProvisionalLoopBreaker) guts)
+  where
+    eligible i = isGStorableMethodId i
+              && isInlinePragma (idInlinePragma i)
+              && isAlwaysActive (inlinePragmaActivation (idInlinePragma i))
+              && not (hasGStorableConstraints (varType i))
+              && isJust (getGStorableType (varType i))
+
+    -- Before occurrence analysis, desugared recursive groups can mark
+    -- even INLINE binders as loop breakers. Clear these temporary marks
+    -- for Core Lint. The first simplifier recomputes occurrence information.
+    clearProvisionalLoopBreaker i
+        | isStrongLoopBreaker (idOccInfo i), isInlinePragma (idInlinePragma i)
+        = zapIdOccInfo i
+        | otherwise = i
+
 putPasses :: Flags -> [CoreToDo] -> Int -> Int -> CoreM [CoreToDo]
 putPasses flags todos ph0 sp = do
-    the_ioref <- liftIO $ newIORef []
+    order <- liftIO $ newIORef []
+    deferred <- liftIO $ newIORef emptyVarSet
     let (before_spec,after_spec)   = splitAt sp  todos
         (before_ph0 ,after_ph0)    = splitAt (ph0-sp) after_spec
-        ordering   = orderingPass     flags the_ioref
-        substitute = substitutionPass flags the_ioref
-        new_todos = concat [before_spec, [ordering], before_ph0, [substitute] , after_ph0]
+        ordering   = orderingPass flags order
+        substitute = substitutionPass flags order deferred
+        new_todos = deferInlining deferred :
+            concat [before_spec, [ordering], before_ph0, [substitute], after_ph0]
     return new_todos
 
 -- | Inform about installation errors.

@@ -1,0 +1,63 @@
+{-# LANGUAGE CPP, DeriveAnyClass, DeriveGeneric #-}
+module Layout where
+
+import Control.Monad (when)
+import Data.Word
+import Foreign.Ptr (Ptr)
+import Foreign.Storable.Generic
+import Foreign.Storable.Generic.Tools (calcOffsets)
+import GHC.Generics (Generic)
+import System.Environment (lookupEnv)
+import System.IO.Unsafe (unsafePerformIO)
+
+-- A round trip alone also passes when offsets are computed at runtime.
+-- Give the field an ordinary layout during compilation and detect any
+-- attempt to evaluate that layout in the test process. This checks both
+-- the generated methods and their unfoldings in the importing module.
+runtimeMarker :: String
+runtimeMarker = "DERIVE_STORABLE_PLUGIN_OFFSETS_TEST_RUNNING"
+
+{-# NOINLINE staticLayout #-}
+staticLayout :: Int -> Int
+staticLayout n = unsafePerformIO $ do
+  running <- lookupEnv runtimeMarker
+  when (running == Just "1") (fail "field layout evaluated at runtime")
+  return n
+
+newtype Field = Field Word32 deriving (Eq, Show)
+
+instance Storable Field where
+  sizeOf _ = staticLayout (sizeOf (0 :: Word32))
+  alignment _ = staticLayout (alignment (0 :: Word32))
+  peekByteOff p off = Field <$> peekByteOff p off
+  pokeByteOff p off (Field x) = pokeByteOff p off x
+
+-- A handwritten instance can keep a boxed (!!) call even when the
+-- derived methods in the same module have inlined the indexing loop.
+newtype Padded = Padded Word8 deriving (Eq, Show)
+
+instance GStorable Padded where
+  gsizeOf _ = 2
+  galignment _ = 1
+  gpeekByteOff p off =
+    Padded <$> peekByteOff p (off + calcOffsets [(staticLayout 1, 1), (1, 1)] !! 1)
+  gpokeByteOff p off (Padded x) =
+    pokeByteOff p (off + calcOffsets [(staticLayout 1, 1), (1, 1)] !! 1) x
+
+data Inner = Inner Word8 Field Word16 deriving (Eq, Show, Generic, GStorable)
+data Outer = Outer Word16 Inner Word32 deriving (Eq, Show, Generic, GStorable)
+
+#ifdef GSTORABLE_SUMTYPES
+-- Exercise both sides of the nested generic sum, including subtree counts.
+data Choice = A Word16 | B Field | C Word8 | D Word16 | E Word8
+  deriving (Eq, Show, Generic, GStorable)
+#endif
+
+-- Compile a caller in the instance module too. The first simplifier
+-- must not inline generic method bodies here before substitution.
+{-# NOINLINE localRoundTrip #-}
+localRoundTrip :: Ptr a -> Int -> Outer -> IO Outer
+localRoundTrip p off value = do
+  when (gsizeOf value /= 20 || galignment value /= 4) (fail "local layout")
+  gpokeByteOff p off value
+  gpeekByteOff p off

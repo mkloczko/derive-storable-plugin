@@ -9,6 +9,11 @@
   ([PR #15](https://github.com/mkloczko/derive-storable-plugin/pull/15)).
 * Keep recursive helper groups in scope and give their local copies fresh
   names to avoid duplicate symbols. Add client and Core regression tests.
+* Fold static field offsets across the supported GHC versions, including
+  computed field indices, call-stack arguments to `!!` and inlined list
+  indexing loops. Fold sum payload alignment and constructor counts.
+  Defer inlining so callers in the instance module use the optimised
+  methods too. Test both static and runtime-dependent layouts.
 
 ## 0.2.3.7  -- 2023-05-07
 

@@ -166,17 +166,13 @@ isSizeOfId ident = getOccName (varName ident)    == mkOccName N.varName "$cgsize
 isAlignmentId :: Id -> Bool
 isAlignmentId ident = getOccName (varName ident) == mkOccName N.varName "$cgalignment"
 
--- | Predicate used to find gpeekByteOff identifiers
+-- A cast in the dictionary can expose a system-generated worker with
+-- the same occurrence name as the ordinary IO-valued method.
 isPeekId :: Id -> Bool
-isPeekId id = occStr == compared1
-    where occStr     = nameStableString $ varName id
-          compared1 = "$_in$$cgpeekByteOff"
+isPeekId i = getOccName (varName i) == mkOccName N.varName "$cgpeekByteOff"
 
--- | Predicate used to find gpeekByteOff identifiers
 isPokeId :: Id -> Bool
-isPokeId id = occStr == compared1
-    where occStr     = nameStableString $ varName id
-          compared1 = "$_in$$cgpokeByteOff"
+isPokeId i = getOccName (varName i) == mkOccName N.varName "$cgpokeByteOff"
 
 --------------------------------------------
 --GStorableChoice methods' identifiers    --

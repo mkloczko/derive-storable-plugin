@@ -21,7 +21,7 @@ where
 import Prelude hiding ((<>))
 
 #if MIN_VERSION_GLASGOW_HASKELL(9,0,1,0)
-import GHC.Core          (Bind(..),Expr(..), CoreExpr, CoreBind, CoreProgram, Alt)
+import GHC.Core          (Bind(..),Expr(..), CoreExpr, CoreBind, CoreProgram, Alt, collectArgs)
 import GHC.Types.Literal (Literal(..))
 import GHC.Types.Id      (isLocalId, isGlobalId,Id, modifyInlinePragma, setInlinePragma, idInfo)
 import GHC.Types.Id.Info
@@ -65,7 +65,7 @@ import GHC.Utils.Outputable
      punctuate, fsep)
 import GHC.Core.Opt.Monad (putMsg, putMsgS)
 #elif MIN_VERSION_GLASGOW_HASKELL(8,2,1,0)
-import CoreSyn (Bind(..),Expr(..), CoreExpr, CoreBind, CoreProgram, Alt)
+import CoreSyn (Bind(..),Expr(..), CoreExpr, CoreBind, CoreProgram, Alt, collectArgs)
 import Literal (Literal(..))
 import Id  (isLocalId, isGlobalId,Id, modifyInlinePragma, setInlinePragma, idInfo)
 import IdInfo
@@ -97,6 +97,7 @@ import CoreMonad (putMsg, putMsgS)
 
 
 
+import Control.Applicative ((<|>))
 import Data.List
 import Data.Maybe
 import Data.Either
@@ -227,10 +228,8 @@ grouping_errors flags m_err = do
 
 
 -- | Print the information related to found GStorable ids.
-foundBinds_info :: Flags    -- ^ Verbosity and ToCrash options
-                -> [Id]     -- ^ GStorable ids.
-                -> CoreM ()
-foundBinds_info flags ids = do
+foundBinds_info :: Flags -> (Id -> Maybe Type) -> [Id] -> CoreM ()
+foundBinds_info flags methodType ids = do
     -- For Pretty printing
     dyn_flags <- getDynFlags
     let (Flags verb _) = flags
@@ -248,13 +247,13 @@ foundBinds_info flags ids = do
         eqType_maybe (Just t1) (Just t2) = t1 `eqType` t2
         eqType_maybe _         _         = False
         -- group and sort the bindings
-        grouped = groupBy (\i1 i2 -> (getGStorableType $ varType i1) `eqType_maybe` (getGStorableType $ varType i2) ) ids
+        grouped = groupBy (\i1 i2 -> methodType i1 `eqType_maybe` methodType i2 ) ids
         sorting = sortBy (\i1 i2 -> varName i1 `compare` varName i2)
         sorted  = map sorting grouped
         -- print groups of bindings
         print_group the_group = case the_group of
             [] -> empty
-            (h:_) -> case getGStorableType $ varType h of
+            (h:_) -> case methodType h of
                 Just gtype ->     ppr  gtype
                               $+$ (fsep $ punctuate comma (map print_binding the_group))
                 Nothing    -> text "Could not get the type of a binding:"
@@ -270,22 +269,34 @@ gstorableSubstitution :: Flags          -- ^ Verbosity and ToCrash options.
 gstorableSubstitution flags type_order_ref guts = do
     type_hierarchy <- liftIO $ readIORef type_order_ref
     let binds  = mg_binds guts
-        -- Get all GStorable binds.
-        -- Check whether the type has no constraints.
-        typeCheck t = if hasGStorableConstraints t
-            then Nothing
-            else getGStorableMethodType t
-        -- predicate = toIsBind (withTypeCheck typeCheck isGStorableMethodId)
-        predicate = toIsBind (isGStorableMethodId)
+        -- A dictionary can contain (worker `cast` co) directly, without
+        -- a separate IO-valued method binding. The worker takes State#
+        -- and returns an unboxed tuple. Use the dictionary's instance
+        -- type instead of decoding this representation of IO.
+        castMethods =
+            [ (worker, t)
+            | NonRec dict rhs <- binds
+            , Just (cls, [t]) <- [splitTyConApp_maybe (varType dict)]
+            , isGStorableInstTyCon cls
+            , Cast (Var worker) _ <- snd (collectArgs rhs)
+            , isPeekId worker || isPokeId worker
+            ]
+        methodType i = lookup i castMethods <|> getGStorableType (varType i)
+
+        -- When GHC keeps both a wrapper and its worker, select the wrapper
+        -- only. replaceIds will inline its worker from the remaining binds.
+        candidate i = isGStorableMethodId i &&
+                      (not (isPeekId i || isPokeId i) || isJust (methodType i))
+        predicate = toIsBind candidate
 
         (gstorable_binds,rest) = partition predicate binds
         -- Check if there are any recursives somehow
         -- The plugin won't be able to handle them.
         (nonrecs, recs) = partition isNonRecBind gstorable_binds
         -- Group the gstorables by nestedness
-        (grouped_binds, m_err_group) = groupBinds type_hierarchy nonrecs
+        (grouped_binds, m_err_group) = groupBindsBy methodType type_hierarchy nonrecs
 
-    foundBinds_info flags $ concatMap getIdsBind $ concat grouped_binds
+    foundBinds_info flags methodType $ concatMap getIdsBind $ concat grouped_binds
     -- Check for errors
     not_grouped <- grouping_errors flags m_err_group
     -- Compile and replace gstorable bindings
