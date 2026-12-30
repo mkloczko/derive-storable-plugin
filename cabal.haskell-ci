@@ -1,0 +1,11 @@
+-- Regenerate with haskell-ci 0.19.20261204 (f7051ac7) or newer.
+-- Keep both 9.14.1 and 9.14.2 to cover the simplifier API change.
+
+-- Keep libtinfo5 available for the older GHC binary distributions.
+distribution: jammy
+ghcup-version: 0.2.7.1
+cabal-install-version: 3.18.1.0
+
+-- The plugin constrains the derive-storable version whose Core it recognises
+-- without importing the library into the compiler.
+error-unused-packages: False
