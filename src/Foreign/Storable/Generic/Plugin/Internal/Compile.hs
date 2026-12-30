@@ -668,11 +668,13 @@ replaceIds gstorable_bs other_bs e@(Var id)
     | isLocalId id
     , ([id_here],rest) <- partition (\x -> id `elem` (map fst x)) $ [bs | Rec bs <- gstorable_bs]
     , Just (_,expr) <- find ((id==).fst) id_here
-    = replaceIds (map Rec rest) other_bs expr
+    = let gs = [b | b@(NonRec _ _) <- gstorable_bs] ++ map Rec rest
+      in Let (Rec [(i, replaceIds gs other_bs e') | (i,e') <- id_here]) (Var id)
     | isLocalId id
     , ([id_here],rest) <- partition (\x -> id `elem` (map fst x)) $ [bs | Rec bs <- other_bs]
     , Just (_,expr) <- find ((id==).fst) id_here
-    = replaceIds gstorable_bs (map Rec rest) expr
+    = let os = [b | b@(NonRec _ _) <- other_bs] ++ map Rec rest
+      in Let (Rec [(i, replaceIds gstorable_bs os e') | (i,e') <- id_here]) (Var id)
     -- If is a global id, or id was not found (local inside the expression) - leave it alone.
     | otherwise = e
 -- Replace on the left and right side of application.
