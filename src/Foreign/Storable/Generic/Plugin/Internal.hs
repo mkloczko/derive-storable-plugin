@@ -21,7 +21,7 @@ where
 import Prelude hiding ((<>))
 
 #if MIN_VERSION_GLASGOW_HASKELL(9,0,1,0)
-import GHC.Plugins (mkVarEnv, lookupVarEnv, funArgTy, noFreeVarsOfType, stripTicksTopE)
+import GHC.Plugins (mkVarEnv, lookupVarEnv, noFreeVarsOfType, stripTicksTopE)
 import GHC.Core          (Bind(..),Expr(..), CoreExpr, CoreBind, CoreProgram, Alt, collectArgs)
 import GHC.Types.Literal (Literal(..))
 import GHC.Types.Id      (isLocalId, isGlobalId,Id, modifyInlinePragma, setInlinePragma, idInfo)
@@ -66,7 +66,7 @@ import GHC.Utils.Outputable
      punctuate, fsep)
 import GHC.Core.Opt.Monad (putMsg, putMsgS)
 #elif MIN_VERSION_GLASGOW_HASKELL(8,2,1,0)
-import GhcPlugins (mkVarEnv, lookupVarEnv, funArgTy, noFreeVarsOfType, stripTicksTopE)
+import GhcPlugins (mkVarEnv, lookupVarEnv, noFreeVarsOfType, stripTicksTopE)
 import CoreSyn (Bind(..),Expr(..), CoreExpr, CoreBind, CoreProgram, Alt, collectArgs)
 import Literal (Literal(..))
 import Id  (isLocalId, isGlobalId,Id, modifyInlinePragma, setInlinePragma, idInfo)
@@ -122,15 +122,6 @@ import Foreign.Storable.Generic.Plugin.Internal.Types
 --------------------
 
 
--- Polymorphic methods may coexist with a SPECIALIZE instance. List all
--- four skipped methods, without treating them as failed optimisations.
-skippedMethodsInfo :: Flags -> [Id] -> CoreM ()
-skippedMethodsInfo (Flags None _) _ = return ()
-skippedMethodsInfo _ [] = return ()
-skippedMethodsInfo _ ids =
-    putMsg $ text "Skipping polymorphic GStorable methods"
-          $$ nest 4 (vcat [ppr i <+> text "::" <+> ppr (varType i) | i <- ids])
-
 groupTypes_info :: Flags -> [[Type]] -> CoreM ()
 groupTypes_info flags types = do
     let (Flags verb _) = flags
@@ -156,13 +147,6 @@ groupTypes flags type_order_ref guts = do
     let ids = filter isGStorableId (concatMap getIdsBind (mg_binds guts))
         types = mapMaybe (getConcreteGStorableType . varType) ids
         (type_order, _) = calcGroupOrder types
-        constrained (ForAllTy _ t) = constrained t
-        constrained t@FunTy{} = hasConstraintKind (funArgTy t)
-        constrained _ = False
-        polymorphic i = isGStorableMethodId i &&
-            (constrained ty || maybe False (not . noFreeVarsOfType) (getGStorableType ty))
-          where ty = varType i
-    skippedMethodsInfo flags (filter polymorphic ids)
     groupTypes_info flags type_order
     liftIO $ writeIORef type_order_ref type_order
     return guts

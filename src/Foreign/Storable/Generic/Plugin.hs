@@ -38,7 +38,7 @@ import Data.Maybe
 import Foreign.Storable.Generic.Plugin.Internal
 import Data.IORef
 import Data.List
-import Control.Monad (when)
+import Control.Monad (unless, when)
 import Control.Monad.IO.Class (liftIO)
 
 import Foreign.Storable.Generic.Plugin.Internal.Error
@@ -115,6 +115,18 @@ mapTopBinders f guts = guts {mg_binds = map prepare (mg_binds guts)}
   where
     prepare (NonRec i e) = NonRec (f i) e
     prepare (Rec pairs) = Rec [(f i, e) | (i, e) <- pairs]
+
+-- Report the original methods before the first simplifier can turn a
+-- polymorphic peek or poke into a State# worker. A SPECIALIZE instance
+-- may coexist with the general dictionary, so this is informational.
+reportSkippedMethods :: Flags -> ModGuts -> CoreM ()
+reportSkippedMethods (Flags None _) _ = return ()
+reportSkippedMethods _ guts = unless (null skipped) $
+    putMsg $ text "Skipping polymorphic GStorable methods"
+          $$ nest 4 (vcat [ppr i <+> text "::" <+> ppr (varType i) | i <- skipped])
+  where
+    skipped = [i | i <- bindersOfBinds (mg_binds guts), isGStorableMethodId i
+                 , isNothing (getConcreteGStorableType (varType i))]
 
 -- A SPECIALIZE instance can hold partially applied polymorphic methods
 -- in its dictionary. The first simplifier can inline these into callers
@@ -194,7 +206,8 @@ putPasses flags todos ph0 sp = do
         (before_ph0 ,after_ph0)    = splitAt (ph0-sp) after_spec
         ordering   = orderingPass flags order
         substitute = substitutionPass flags order deferred
-        prepare = CoreDoPluginPass "GStorable - defer inlining" $ \guts ->
+        prepare = CoreDoPluginPass "GStorable - defer inlining" $ \guts -> do
+            reportSkippedMethods flags guts
             exposeSpecialised guts >>= deferInlining deferred
         special = CoreDoPluginPass "GStorable - defer specialisations" (deferInlining deferred)
         new_todos = prepare : concat [before_spec, [special, ordering], before_ph0, [substitute], after_ph0]
