@@ -215,8 +215,8 @@ isChoicePokeId id = compared1 == occStr || compared2 == occStr
 isSpecGStorableInstId :: Id -> Bool
 isSpecGStorableInstId id = cutted_occ_name == gstorable_dict_name
                        && cutted_occ_name2 /= gstorable'_dict_name
-    where cutted_occ_name = cutOccName 11 $ getOccName (varName id)
-          cutted_occ_name2 = cutOccName 12 $ getOccName (varName id)
+    where cutted_occ_name = cutOccName 13 $ getOccName (varName id)
+          cutted_occ_name2 = cutOccName 14 $ getOccName (varName id)
           gstorable_dict_name = mkOccName N.varName "$s$fGStorable"
           gstorable'_dict_name = mkOccName N.varName "$s$fGStorable'"
 

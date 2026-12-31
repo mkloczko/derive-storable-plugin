@@ -1,4 +1,4 @@
-{-# LANGUAGE CPP #-}
+{-# LANGUAGE CPP, DeriveGeneric, FlexibleInstances #-}
 {-# OPTIONS_GHC -fplugin=Foreign.Storable.Generic.Plugin #-}
 {-# OPTIONS_GHC -fplugin-opt=Foreign.Storable.Generic.Plugin:-crash #-}
 module Main where
@@ -12,6 +12,7 @@ import Foreign.Marshal.Utils (fillBytes)
 import Foreign.Storable.Generic (GStorable (..), Storable (..))
 import Foreign.Storable.Generic.Tools (calcOffsets)
 import Fallback (Late(..))
+import GHC.Generics (Generic)
 import Layout
 import System.Environment (lookupEnv, setEnv)
 import System.IO.Unsafe (unsafePerformIO)
@@ -33,14 +34,14 @@ instance GStorable Dynamic where
     let ix = off `mod` 2
     in pokeByteOff p (off - ix + calcOffsets [(1, 1), (1, 1)] !! ix) x
 
--- Both branches contain a closed lookup. Failure in the first must
--- neither abort compilation under -crash nor prevent folding the second.
-{-# NOINLINE guardedSize #-}
-guardedSize :: Int
-guardedSize = unsafePerformIO $ do
-  running <- lookupEnv "DERIVE_STORABLE_PLUGIN_GUARDED"
+{-# NOINLINE staticSize #-}
+staticSize :: Int
+staticSize = unsafePerformIO $ do
+  running <- lookupEnv "DERIVE_STORABLE_PLUGIN_STATIC_SIZE"
   if running == Just "1" then fail "valid lookup left at runtime" else return 1
 
+-- Both branches contain a closed lookup. Failure in the first must
+-- neither abort compilation under -crash nor prevent folding the second.
 newtype Guarded = Guarded Word8 deriving (Eq, Show)
 
 instance GStorable Guarded where
@@ -48,17 +49,38 @@ instance GStorable Guarded where
   galignment _ = 1
   gpeekByteOff p off =
     let delta | off == 0 = calcOffsets [(1, 1)] !! 3
-              | otherwise = calcOffsets [(guardedSize, 1), (1, 1)] !! 1
+              | otherwise = calcOffsets [(staticSize, 1), (1, 1)] !! 1
     in Guarded <$> peekByteOff p (off + delta)
   gpokeByteOff p off (Guarded x) = pokeByteOff p (off + 1) x
+
+-- A polymorphic dictionary and its concrete specialisation coexist.
+-- The static layout must disappear from the specialised methods.
+newtype Byte = Byte Word8 deriving (Eq, Show)
+
+instance Storable Byte where
+  sizeOf _ = staticSize
+  alignment _ = 1
+  peekByteOff p off = Byte <$> peekByteOff p off
+  pokeByteOff p off (Byte x) = pokeByteOff p off x
+
+data Pair a = Pair a Word8 deriving (Eq, Show, Generic)
+
+instance Storable a => GStorable (Pair a) where
+  {-# SPECIALIZE instance GStorable (Pair Byte) #-}
 
 main :: IO ()
 main = do
   setEnv runtimeMarker "1"
-  setEnv "DERIVE_STORABLE_PLUGIN_GUARDED" "1"
+  setEnv "DERIVE_STORABLE_PLUGIN_STATIC_SIZE" "1"
   expect 1 (gsizeOf (Late 0))
   expect 1 (galignment (Late 0))
   allocaBytesAligned 8 4 $ \p -> do
+    let pair = Pair (Byte 1) 2
+    expect 2 (gsizeOf pair)
+    expect 1 (galignment pair)
+    gpokeByteOff p 2 pair
+    expect (2 :: Word8) =<< peekByteOff p 3
+    expect pair =<< gpeekByteOff p 2
     gpokeByteOff p 2 (Guarded 17)
     expect (Guarded 17) =<< gpeekByteOff p 2
     bad <- try (gpeekByteOff p 0) :: IO (Either ErrorCall Guarded)

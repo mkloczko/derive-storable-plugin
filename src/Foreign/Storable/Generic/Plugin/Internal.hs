@@ -21,7 +21,7 @@ where
 import Prelude hiding ((<>))
 
 #if MIN_VERSION_GLASGOW_HASKELL(9,0,1,0)
-import GHC.Plugins (mkVarEnv, lookupVarEnv)
+import GHC.Plugins (mkVarEnv, lookupVarEnv, funArgTy, noFreeVarsOfType, stripTicksTopE)
 import GHC.Core          (Bind(..),Expr(..), CoreExpr, CoreBind, CoreProgram, Alt, collectArgs)
 import GHC.Types.Literal (Literal(..))
 import GHC.Types.Id      (isLocalId, isGlobalId,Id, modifyInlinePragma, setInlinePragma, idInfo)
@@ -66,7 +66,7 @@ import GHC.Utils.Outputable
      punctuate, fsep)
 import GHC.Core.Opt.Monad (putMsg, putMsgS)
 #elif MIN_VERSION_GLASGOW_HASKELL(8,2,1,0)
-import GhcPlugins (mkVarEnv, lookupVarEnv)
+import GhcPlugins (mkVarEnv, lookupVarEnv, funArgTy, noFreeVarsOfType, stripTicksTopE)
 import CoreSyn (Bind(..),Expr(..), CoreExpr, CoreBind, CoreProgram, Alt, collectArgs)
 import Literal (Literal(..))
 import Id  (isLocalId, isGlobalId,Id, modifyInlinePragma, setInlinePragma, idInfo)
@@ -122,29 +122,14 @@ import Foreign.Storable.Generic.Plugin.Internal.Types
 --------------------
 
 
-groupTypes_errors :: Flags -> [Error] -> CoreM ()
-groupTypes_errors flags errors = do
-    let (Flags verb to_crash) = flags
-        crasher errs = case errs of
-            [] -> return ()
-            _  -> error "Crashing..."
-        print_header txt = case verb of
-            None  -> empty
-            other ->    text "Errors while grouping types - types not found for: "
-                     $$ nest 4 txt
-        print_tyNotF verb id = case verb of
-            None  -> empty
-            other -> ppr id $$ nest 13 (text "::") <+> ppr (varType id)
-        print_err    err = case err of
-            TypeNotFound id -> print_tyNotF verb id
-            other           -> pprError verb other
-        printer errs = case errs of
-            [] -> return ()
-            ls ->  putMsg $ print_header (vcat (map print_err errs))
-    -- Do printing
-    -- Eventually crash.
-    printer errors
-    when to_crash $ crasher errors
+-- Polymorphic methods may coexist with a SPECIALIZE instance. List all
+-- four skipped methods, without treating them as failed optimisations.
+skippedMethodsInfo :: Flags -> [Id] -> CoreM ()
+skippedMethodsInfo (Flags None _) _ = return ()
+skippedMethodsInfo _ [] = return ()
+skippedMethodsInfo _ ids =
+    putMsg $ text "Skipping polymorphic GStorable methods"
+          $$ nest 4 (vcat [ppr i <+> text "::" <+> ppr (varType i) | i <- ids])
 
 groupTypes_info :: Flags -> [[Type]] -> CoreM ()
 groupTypes_info flags types = do
@@ -168,31 +153,15 @@ groupTypes_info flags types = do
 -- the order of compilation.
 groupTypes :: Flags -> IORef [[Type]] -> ModGuts -> CoreM ModGuts
 groupTypes flags type_order_ref guts = do
-    let binds = mg_binds guts
-        -- Get GStorable ids that are fully defined.
-        all_ids = concatMap getIdsBind binds
-        with_typecheck = withTypeCheck getGStorableType isGStorableId
-        predicate id = and [ with_typecheck id
-                           , not (hasGStorableConstraints $ varType id)
-                           ]
-        gstorable_ids = filter predicate all_ids
-        -- Now process them - different ids
-        -- will have different type signatures.
-        -- It is possible to fetch the types from them.
-        m_gstorable_types = map (getGStorableType.varType) gstorable_ids
-        -- Grab any errors related to types not found.
-        bad_types_zip id m_t = case m_t of
-            Nothing -> Just $ TypeNotFound id
-            Just _  -> Nothing
-        bad_types     =    catMaybes $ zipWith bad_types_zip gstorable_ids m_gstorable_types
-        -- type_list is used instead of type_set because Type has no uniquable instance.
-        type_list = [ t | Just t <- m_gstorable_types]
-        -- Calculate the type ordering.
-        (type_order,m_error) = calcGroupOrder type_list
-
+    let ids = filter isGStorableId (concatMap getIdsBind (mg_binds guts))
+        types = mapMaybe (getConcreteGStorableType . varType) ids
+        (type_order, _) = calcGroupOrder types
+        constrained (ForAllTy _ t) = constrained t
+        constrained t@FunTy{} = hasConstraintKind (funArgTy t)
+        constrained _ = False
+        polymorphic i = isGStorableMethodId i && constrained (varType i)
+    skippedMethodsInfo flags (filter polymorphic ids)
     groupTypes_info flags type_order
-    groupTypes_errors flags bad_types
-
     liftIO $ writeIORef type_order_ref type_order
     return guts
 
@@ -270,16 +239,18 @@ gstorableSubstitution flags type_order_ref guts = do
             [ (worker, t)
             | NonRec dict rhs <- binds
             , Just (cls, [t]) <- [splitTyConApp_maybe (varType dict)]
-            , isGStorableInstTyCon cls
-            , Cast (Var worker) _ <- snd (collectArgs rhs)
-            , isPeekId worker || isPokeId worker
+            , isGStorableInstTyCon cls, noFreeVarsOfType t
+            , arg <- snd (collectArgs (untick rhs))
+            , Cast body _ <- [untick arg]
+            , Var worker <- [untick body]
+            , isPeekId worker || isPokeId worker || isSpecPeekId worker || isSpecPokeId worker
             ]
-        methodType i = lookup i castMethods <|> getGStorableType (varType i)
+        untick = stripTicksTopE (const True)
+        methodType i = lookup i castMethods <|> getConcreteGStorableType (varType i)
 
         -- When GHC keeps both a wrapper and its worker, select the wrapper
         -- only. replaceIds will inline its worker from the remaining binds.
-        candidate i = isGStorableMethodId i &&
-                      (not (isPeekId i || isPokeId i) || isJust (methodType i))
+        candidate i = isGStorableMethodId i && isJust (methodType i)
         predicate = toIsBind candidate
 
         (gstorable_binds,rest) = partition predicate binds

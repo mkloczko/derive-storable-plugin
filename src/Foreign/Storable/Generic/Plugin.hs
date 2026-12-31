@@ -27,8 +27,10 @@ import GHC.Core.Opt.Simplify (so_mode)
 #endif
 #if   MIN_VERSION_GLASGOW_HASKELL(9,0,1,0)
 import GHC.Plugins
+import GHC.Core.Opt.Arity (etaExpand)
 #else
 import GhcPlugins
+import CoreArity (etaExpand)
 #endif
 
 import Data.Maybe
@@ -40,8 +42,9 @@ import Control.Monad (when)
 import Control.Monad.IO.Class (liftIO)
 
 import Foreign.Storable.Generic.Plugin.Internal.Error
-import Foreign.Storable.Generic.Plugin.Internal.Predicates (isGStorableMethodId)
-import Foreign.Storable.Generic.Plugin.Internal.Types (getGStorableType, hasGStorableConstraints)
+import Foreign.Storable.Generic.Plugin.Internal.Predicates
+    (isGStorableMethodId, isSpecGStorableInstId, isSizeOfId, isAlignmentId, isPeekId, isPokeId)
+import Foreign.Storable.Generic.Plugin.Internal.Types (getConcreteGStorableType, getGStorableInstType)
 
 -- | The plugin itself.
 plugin :: Plugin
@@ -113,14 +116,57 @@ mapTopBinders f guts = guts {mg_binds = map prepare (mg_binds guts)}
     prepare (NonRec i e) = NonRec (f i) e
     prepare (Rec pairs) = Rec [(f i, e) | (i, e) <- pairs]
 
+-- A SPECIALIZE instance can hold partially applied polymorphic methods
+-- in its dictionary. The first simplifier can inline these into callers
+-- before GHC creates any specialised bindings. Older GHCs may never
+-- create a specialised peek or poke. Give each field a concrete binder
+-- up front and use it in the dictionary unfolding as well as its RHS.
+exposeSpecialised :: ModGuts -> CoreM ModGuts
+exposeSpecialised guts = do
+    binds <- concat <$> mapM expand (mg_binds guts)
+    return guts {mg_binds = binds}
+  where
+    expand (NonRec i e) = map (uncurry NonRec) <$> expose (i, e)
+    expand (Rec pairs) = do
+        pairs' <- concat <$> mapM expose pairs
+        return [Rec pairs']
+
+    expose (i, rhs)
+        | isSpecGStorableInstId i
+        , Just t <- getGStorableInstType (varType i), noFreeVarsOfType t
+        , u@DFunUnfolding{df_bndrs = [], df_con = dc} <- realIdUnfolding i
+        , (con@(Var mk), [ty@(Type _), size, align, peek, poke]) <- collectArgs rhs
+        , mk == dataConWorkId dc
+        , and (zipWith applied [isSizeOfId, isAlignmentId, isPeekId, isPokeId] [size, align, peek, poke])
+        = do
+            methods <- sequence [method "$s$cgsizeOf" 1 size, method "$s$cgalignment" 1 align,
+                                 method "$s$cgpeekByteOff" 2 peek, method "$s$cgpokeByteOff" 3 poke]
+            let args = ty : map (Var . fst) methods
+                dict = setIdUnfolding i u{df_args = args}
+            return (methods ++ [(dict, mkApps con args)])
+    expose pair = return [pair]
+
+    applied p e = case collectArgs e of
+        (Var f, _ : _) -> p f
+        _ -> False
+
+    method name arity e = do
+        i <- mkSysLocalM (fsLit name)
+#if MIN_VERSION_GLASGOW_HASKELL(9,0,1,0)
+               manyDataConTy
+#endif
+               (exprType e)
+        return (i, etaExpand arity e)
+
 -- Keep both derived INLINE methods and ordinary handwritten methods out
 -- of same-module callers until their layouts have been simplified. Run
 -- again after specialisation for new concrete methods. Remember the exact
 -- pragma and leave NOINLINE and phase-controlled pragmas alone.
-deferInlining :: IORef (VarEnv InlinePragma) -> CoreToDo
-deferInlining deferred = CoreDoPluginPass "GStorable - defer inlining" $ \guts -> do
+deferInlining :: IORef (VarEnv InlinePragma) -> ModGuts -> CoreM ModGuts
+deferInlining deferred guts = do
     let methods = [(i, idInlinePragma i) | i <- bindersOfBinds (mg_binds guts), eligible i]
-        delay i | eligible i = setInlineActivation i NeverActive
+        delayed = mkVarSet (map fst methods)
+        delay i | i `elemVarSet` delayed = setInlineActivation i NeverActive
                 | otherwise = i
     liftIO $ modifyIORef' deferred (\env -> extendVarEnvList env methods)
     return (mapTopBinders (delay . clearProvisionalLoopBreaker) guts)
@@ -128,8 +174,7 @@ deferInlining deferred = CoreDoPluginPass "GStorable - defer inlining" $ \guts -
     eligible i = isGStorableMethodId i
               && (isDefaultInlinePragma pragma || isInlinePragma pragma)
               && isAlwaysActive (inlinePragmaActivation pragma)
-              && not (hasGStorableConstraints (varType i))
-              && maybe False noFreeVarsOfType (getGStorableType (varType i))
+              && isJust (getConcreteGStorableType (varType i))
       where
         pragma = idInlinePragma i
 
@@ -149,8 +194,10 @@ putPasses flags todos ph0 sp = do
         (before_ph0 ,after_ph0)    = splitAt (ph0-sp) after_spec
         ordering   = orderingPass flags order
         substitute = substitutionPass flags order deferred
-        new_todos = deferInlining deferred :
-            concat [before_spec, [deferInlining deferred, ordering], before_ph0, [substitute], after_ph0]
+        prepare = CoreDoPluginPass "GStorable - defer inlining" $ \guts ->
+            exposeSpecialised guts >>= deferInlining deferred
+        special = CoreDoPluginPass "GStorable - defer specialisations" (deferInlining deferred)
+        new_todos = prepare : concat [before_spec, [special, ordering], before_ph0, [substitute], after_ph0]
     return new_todos
 
 -- | Inform about installation errors.
