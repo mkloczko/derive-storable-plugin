@@ -81,6 +81,13 @@ main = do
     gpokeByteOff p 2 pair
     expect (2 :: Word8) =<< peekByteOff p 3
     expect pair =<< gpeekByteOff p 2
+    -- A different type still uses the general instance.
+    let other = Pair (0x1234 :: Word16) 90
+    expect 4 (gsizeOf other)
+    expect 2 (galignment other)
+    gpokeByteOff p 2 other
+    expect (90 :: Word8) =<< peekByteOff p 4
+    expect other =<< gpeekByteOff p 2
     gpokeByteOff p 2 (Guarded 17)
     expect (Guarded 17) =<< gpeekByteOff p 2
     bad <- try (gpeekByteOff p 0) :: IO (Either ErrorCall Guarded)

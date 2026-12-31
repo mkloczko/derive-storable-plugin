@@ -44,8 +44,10 @@ instance GStorable Padded where
   galignment _ = 1
   gpeekByteOff p off =
     Padded <$> peekByteOff p (off + calcOffsets [(staticLayout 1, 1), (1, 1)] !! 1)
+  -- This method also depends on the size method of its own instance.
   gpokeByteOff p off (Padded x) =
-    pokeByteOff p (off + calcOffsets [(staticLayout 1, 1), (1, 1)] !! 1) x
+    let padding = gsizeOf (Padded 0) - 1
+    in pokeByteOff p (off + calcOffsets [(staticLayout padding, 1), (1, 1)] !! 1) x
 
 data Inner = Inner Word8 Field Word16 deriving (Eq, Show, Generic, GStorable)
 data Outer = Outer Word16 Inner Word32 deriving (Eq, Show, Generic, GStorable)

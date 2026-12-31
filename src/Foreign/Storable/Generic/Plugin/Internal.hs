@@ -159,7 +159,9 @@ groupTypes flags type_order_ref guts = do
         constrained (ForAllTy _ t) = constrained t
         constrained t@FunTy{} = hasConstraintKind (funArgTy t)
         constrained _ = False
-        polymorphic i = isGStorableMethodId i && constrained (varType i)
+        polymorphic i = isGStorableMethodId i &&
+            (constrained ty || maybe False (not . noFreeVarsOfType) (getGStorableType ty))
+          where ty = varType i
     skippedMethodsInfo flags (filter polymorphic ids)
     groupTypes_info flags type_order
     liftIO $ writeIORef type_order_ref type_order

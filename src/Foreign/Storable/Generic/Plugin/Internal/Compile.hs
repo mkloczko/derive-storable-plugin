@@ -721,13 +721,16 @@ compileGroups :: Flags            -- ^ Error handling.
               -> [[CoreBind]]     -- ^ Ordered gstorable bindings.
               -> [CoreBind]       -- ^ Non-gstorable bindings, used for replacing ids.
               -> CoreM [CoreBind] -- ^ The compiled (or not) bindings.
-compileGroups flags groups rest = go 0 [] [] prepared
+compileGroups flags groups rest = do
+    compileGroups_error flags 0 (map CompilationNotSupported recursive)
+    go 0 [] recursive prepared
   where
     -- Field types alone miss dependencies through Storable wrappers and
     -- between methods of one instance. Expand helpers once, then order
     -- methods by the local Ids actually referenced by their Core.
+    (methods, recursive) = partition isNonRecBind (concat groups)
     prepared = [(b, rhs, exprFreeVars e)
-               | b <- concat groups
+               | b <- methods
                , let rhs = replaceIdsBind rest [] b
                , NonRec _ e <- [rhs]]
 
@@ -751,10 +754,14 @@ compileGroups flags groups rest = go 0 [] [] prepared
     compile done (original, expanded, deps) = do
         let b | isEmptyVarSet deps = expanded
               | otherwise = replaceIdsBind done [] expanded
-        result <- compileGStorableBind b
-        case result of
-            Right bind -> lintBind original (replaceUnfoldingBind bind)
-            Left err -> return (Left err)
+        case b of
+            NonRec _ e | not (closed e) ->
+                return $ Left $ CompilationError original [text "A local dependency could not be resolved"]
+            _ -> do
+                result <- compileGStorableBind b
+                case result of
+                    Right bind -> lintBind original (replaceUnfoldingBind bind)
+                    Left err -> return (Left err)
 
 -- | Report errors during the compileGroups stage.
 compileGroups_error :: Flags -> Int -> [Error] -> CoreM ()
