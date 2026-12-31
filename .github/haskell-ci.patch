@@ -1,0 +1,38 @@
+--- a/.github/workflows/haskell-ci.yml
++++ b/.github/workflows/haskell-ci.yml
+@@ -121,6 +121,8 @@
+           "$HOME/.ghcup/bin/ghcup" install ghc "$HCVER" || (cat "$HOME"/.ghcup/logs/*.* && false)
+           HC=$("$HOME/.ghcup/bin/ghcup" whereis ghc "$HCVER")
+-          HCPKG=$(echo "$HC" | sed 's#ghc$#ghc-pkg#')
+-          HADDOCK=$(echo "$HC" | sed 's#ghc$#haddock#')
++          HCPKG="${HC%/*}/ghc-pkg"
++          HADDOCK="${HC%/*}/haddock"
++          "$HCPKG" --version
++          "$HADDOCK" --version
+           echo "HC=$HC" >> "$GITHUB_ENV"
+           echo "HCPKG=$HCPKG" >> "$GITHUB_ENV"
+@@ -166,5 +168,5 @@
+             prefix: $CABAL_DIR
+           repository hackage.haskell.org
+-            url: http://hackage.haskell.org/
++            url: https://hackage.haskell.org/
+           EOF
+           cat >> $CABAL_CONFIG <<EOF
+@@ -221,5 +223,6 @@
+           cat >> cabal.project <<EOF
+           EOF
+-          $HCPKG list --simple-output --names-only | perl -ne 'for (split /\s+/) { print "constraints: any.$_ installed\n" unless /^(derive-storable-plugin)$/; }' >> cabal.project.local
++          packages=$("$HCPKG" list --simple-output --names-only)
++          echo "$packages" | perl -ne 'for (split /\s+/) { print "constraints: any.$_ installed\n" unless /^(derive-storable-plugin)$/; }' >> cabal.project.local
+           cat cabal.project
+           cat cabal.project.local
+@@ -236,4 +239,9 @@
+       - name: install dependencies
+         run: |
++          for attempt in 1 2 3; do
++            $CABAL v2-build $ARG_COMPILER $ARG_TESTS $ARG_BENCH --only-download -j2 all && break
++            [ "$attempt" -lt 3 ] || exit 1
++            sleep "$((10 * attempt))"
++          done
+           $CABAL v2-build $ARG_COMPILER --disable-tests --disable-benchmarks --dependencies-only -j2 all
+           $CABAL v2-build $ARG_COMPILER $ARG_TESTS $ARG_BENCH --dependencies-only -j2 all

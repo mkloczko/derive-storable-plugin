@@ -9,3 +9,7 @@ cabal-install-version: 3.18.1.0
 -- The plugin constrains the derive-storable version whose Core it recognises
 -- without importing the library into the compiler.
 error-unused-packages: False
+
+-- GHCup returns versioned compiler paths. Resolve the matching tools in
+-- the same directory and retry transient Hackage downloads before building.
+github-patches: .github/haskell-ci.patch
