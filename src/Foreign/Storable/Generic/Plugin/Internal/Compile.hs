@@ -42,6 +42,7 @@ where
 import Prelude hiding ((<>))
 
 #if MIN_VERSION_GLASGOW_HASKELL(9,0,1,0)
+import GHC.Plugins (localiseId, setIdNotExported, mkEmptySubst, mkInScopeSet, exprFreeVars, extendVarSetList, substExpr)
 import GHC.Core (Bind(..),Expr(..), CoreExpr, CoreBind, CoreProgram, Alt(..), AltCon(..), isId, Unfolding(..))
 import GHC.Types.Literal (Literal(..))
 import GHC.Types.Id      (isLocalId, isGlobalId,setIdInfo, Id)
@@ -79,6 +80,7 @@ import GHC.Core.Opt.Monad (putMsg, putMsgS)
 import GHC.Builtin.Names  (buildIdKey, augmentIdKey)
 import GHC.Builtin.Types.Prim (intPrimTy)
 #elif MIN_VERSION_GLASGOW_HASKELL(8,2,1,0)
+import GhcPlugins (localiseId, setIdNotExported, mkEmptySubst, mkInScopeSet, exprFreeVars, extendVarSetList, substExpr)
 import CoreSyn (Bind(..),Expr(..), CoreExpr, CoreBind, CoreProgram, Alt, AltCon(..), isId, Unfolding(..))
 import Literal (Literal(..))
 import Id  (isLocalId, isGlobalId,setIdInfo, Id)
@@ -594,15 +596,13 @@ compileGStorableBind core_bind
 
 -- | Put the expression back into the unfolding core expr.
 replaceUnfoldingBind :: CoreBind -> CoreBind
-replaceUnfoldingBind b@(NonRec id expr)
+replaceUnfoldingBind b
     | NonRec id expr <- b
     , isId id
     , id_info <- idInfo id
-    , unfolding <- unfoldingInfo id_info
-    , _ <- uf_tmpl
+    , unfolding@CoreUnfolding{} <- unfoldingInfo id_info
     = NonRec (setIdInfo id $ setUnfoldingInfo id_info unfolding{uf_tmpl = expr} ) expr
-    | otherwise
-    = b
+    | otherwise = b
 
 
 -- | Lint a binding
@@ -651,6 +651,20 @@ replaceIdsBind :: [CoreBind] -- ^ Replace with - for GStorable bindings
 replaceIdsBind gstorable_bs other_bs (NonRec id e) = NonRec id (replaceIds gstorable_bs other_bs e)
 replaceIdsBind gstorable_bs other_bs (Rec    recs) = Rec $ map (\(id,e) -> (id,replaceIds gstorable_bs other_bs e)) recs
 
+-- | Rebind the entire recursive group locally. Top-level names can be
+-- exported or external. Put the original Ids in scope so GHC freshens the
+-- binders and consistently rewrites recursive calls and the result.
+localRec :: Id -> [(Id, CoreExpr)] -> CoreExpr
+localRec target pairs =
+    let local i = setIdNotExported (localiseId i)
+        expr = Let (Rec [(local i, rhs) | (i, rhs) <- pairs]) (Var target)
+        scope = extendVarSetList (exprFreeVars expr) (map fst pairs)
+    in substExpr
+#if !MIN_VERSION_GLASGOW_HASKELL(9,0,1,0)
+         (text "localRec")
+#endif
+         (mkEmptySubst (mkInScopeSet scope)) expr
+
 -- | Substitutes the localIds inside the expressions with bodies of provided bindings.
 replaceIds :: [CoreBind] -- ^ Replace with - for GStorable bindins
            -> [CoreBind] -- ^ Replace with - for other top-bindings
@@ -667,14 +681,12 @@ replaceIds gstorable_bs other_bs e@(Var id)
     -- For recs. The substituted component has to be removed.
     | isLocalId id
     , ([id_here],rest) <- partition (\x -> id `elem` (map fst x)) $ [bs | Rec bs <- gstorable_bs]
-    , Just (_,expr) <- find ((id==).fst) id_here
     = let gs = [b | b@(NonRec _ _) <- gstorable_bs] ++ map Rec rest
-      in Let (Rec [(i, replaceIds gs other_bs e') | (i,e') <- id_here]) (Var id)
+      in localRec id [(i, replaceIds gs other_bs e') | (i,e') <- id_here]
     | isLocalId id
     , ([id_here],rest) <- partition (\x -> id `elem` (map fst x)) $ [bs | Rec bs <- other_bs]
-    , Just (_,expr) <- find ((id==).fst) id_here
     = let os = [b | b@(NonRec _ _) <- other_bs] ++ map Rec rest
-      in Let (Rec [(i, replaceIds gstorable_bs os e') | (i,e') <- id_here]) (Var id)
+      in localRec id [(i, replaceIds gstorable_bs os e') | (i,e') <- id_here]
     -- If is a global id, or id was not found (local inside the expression) - leave it alone.
     | otherwise = e
 -- Replace on the left and right side of application.

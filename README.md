@@ -4,6 +4,23 @@
 
 The goal of `derive-storable-plugin` is to support the [derive-storable](http://hackage.haskell.org/package/derive-storable) package. It introduces optimisations to GStorable methods derived using GHC.Generics at core-to-core passes. 
 
+# Compiler support
+
+The plugin accepts `ghc` and `ghci` versions `>= 8.2 && < 9.15`. Build the
+plugin and your application with the same GHC and enable `-O1` or `-O2` so
+the simplifier and specialiser run. CPP selects the compiler API at build
+time. No version-specific flags are needed.
+
+| GHC releases | How the plugin finds simplifier phase zero |
+| --- | --- |
+| 8.2 through 9.4 | Read `sm_phase` directly from the simplifier mode and match `Phase 0`. |
+| 9.6 through 9.14.1 | Read the mode through `so_mode` and match `Phase 0`. |
+| 9.14.2 and later in the 9.14 series | Match `SimplPhase (Phase 0)` in the new phase type. |
+
+`cabal test all` runs the C layout checks, a round trip using a recursive
+size helper and a direct Core substitution test. The last check exercises
+the same recursive group on every GHC regardless of simplifier output.
+
 # Usage
 
 Just add a `-fplugin=Foreign.Storable.Generic.Plugin` flag and you're set. You might also want to pass a verbosity flag -vX, where X is either 0,1 or 2. By default the verbosity flag is set to `-v1`. 
