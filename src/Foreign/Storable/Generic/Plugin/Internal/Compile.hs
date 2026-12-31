@@ -42,6 +42,12 @@ where
 import Prelude hiding ((<>))
 
 #if MIN_VERSION_GLASGOW_HASKELL(9,0,1,0)
+#if MIN_VERSION_GLASGOW_HASKELL(9,2,0,0)
+import GHC.Types.Tickish (tickishCounts)
+#else
+import GHC.Plugins (tickishCounts)
+#endif
+import GHC.Plugins (collectArgsTicks, stripTicksTopE, stripTicksE)
 import GHC.Plugins (collectArgs, collectBinders, mkLams, exprType, nameModule_maybe, moduleName, moduleNameString,
                      VarSet, isEmptyVarSet, emptyVarSet, unionVarSet, unionVarSets, elemVarSet, mkVarSet, intersectsVarSet)
 import GHC.Plugins (localiseId, setIdNotExported, mkEmptySubst, mkInScopeSet, exprFreeVars, extendVarSetList, substExpr)
@@ -82,6 +88,7 @@ import GHC.Core.Opt.Monad (putMsg, putMsgS)
 import GHC.Builtin.Names  (buildIdKey, augmentIdKey)
 import GHC.Builtin.Types.Prim (intPrimTy, intPrimTyCon)
 #elif MIN_VERSION_GLASGOW_HASKELL(8,2,1,0)
+import GhcPlugins (collectArgsTicks, stripTicksTopE, stripTicksE, tickishCounts)
 import GhcPlugins (collectArgs, collectBinders, mkLams, exprType, nameModule_maybe, moduleName, moduleNameString,
                      VarSet, isEmptyVarSet, emptyVarSet, unionVarSet, unionVarSets, elemVarSet, mkVarSet, intersectsVarSet)
 import GhcPlugins (localiseId, setIdNotExported, mkEmptySubst, mkInScopeSet, exprFreeVars, extendVarSetList, substExpr)
@@ -386,20 +393,26 @@ fromModule modName names i =
 isLayoutHelper :: [String] -> Id -> Bool
 isLayoutHelper = fromModule "Foreign.Storable.Generic.Tools"
 
+-- Look through source and cost-centre annotations for matching. Keep the original
+-- Core for evaluation and fallback. Counting ticks are never floated.
+untick :: CoreExpr -> CoreExpr
+untick = stripTicksTopE (not . tickishCounts)
+
 isOffsets :: CoreExpr -> Bool
-isOffsets (App (Var f) _) = isLayoutHelper ["calcOffsets"] f
-isOffsets _ = False
+isOffsets e
+    | App fun _ <- untick e, Var f <- untick fun = isLayoutHelper ["calcOffsets"] f
+    | otherwise = False
 
 offsetList :: [OffsetScope] -> CoreExpr -> Maybe CoreExpr
 offsetList scope e
     | isOffsets e = Just e
-    | Just (IntList _ list) <- lookupScope scope e = Just list
+    | Just (IntList _ list) <- lookupScope scope (untick e) = Just list
     | otherwise = Nothing
 
 -- See Note [Offset substitution]. replaceIds brings a floated loop back
 -- into the expression as a local recursive binding.
 indexer :: CoreExpr -> Maybe Id
-indexer f = case collectArgs f of
+indexer f = case collectArgs (stripTicksE (not . tickishCounts) f) of
     (Var i, _) | isIndexer i -> Just i
     (Let (Rec [(loop, body)]) (Var result), [])
         | loop == result
@@ -426,26 +439,39 @@ returns tc e = case splitTyConApp_maybe (exprType e) of
 caseExprIndex :: [OffsetScope] -> CoreExpr -> Maybe CoreExpr
 caseExprIndex scope = fmap snd . offsetLookup scope
 
+-- An inlined indexing loop may still be a join point. Match its call
+-- inside the letrec and keep the jump saturated and in tail position.
+lookupParts :: [OffsetScope] -> CoreExpr -> Maybe (Id, CoreExpr, CoreExpr, CoreExpr -> CoreExpr)
+lookupParts scope e = do
+    let (wrap, body) = case e of
+            Let b@(Rec [_]) call -> (Let b, untick call)
+            _ -> (id, e)
+    case body of
+        App fun ix
+            | App f offsets <- untick fun
+            , Just list <- offsetList scope offsets
+            , Just i <- indexer (wrap f)
+            -> Just (i, list, ix, wrap . App (App f list))
+        _ -> Nothing
+
 offsetLookup :: [OffsetScope] -> CoreExpr -> Maybe (Id, CoreExpr)
-offsetLookup scope (App (App f offsets) ix)
-    | Just list <- offsetList scope offsets
-    , Just i <- indexer f
-    , let call = App (App f list) (operand ix)
-    , closed call, returns intTyCon call
-    = Just (i, call)
+offsetLookup scope e = do
+    (i, _, ix, rebuild) <- lookupParts scope e
+    let call = rebuild (operand ix)
+    guard (closed call && returns intTyCon call)
+    return (i, call)
   where
     operand (App a b) = App (operand a) (operand b)
-    operand e = fromMaybe e (inScopeAll scope e)
-offsetLookup _ _ = Nothing
+    operand (Tick t x) = Tick t (operand x)
+    operand x = fromMaybe x (inScopeAll scope x)
 
 -- GHC 8.2 and 8.4 leave some field counts as boxed Ints. Only consider
 -- unboxings whose results are actually used as indices in offset lookups.
 indexInputs :: [OffsetScope] -> CoreExpr -> VarSet
 indexInputs scope = collect
   where
-    collect (App (App f offsets) ix)
-        | Just list <- offsetList scope offsets, closed list
-        , Just _ <- indexer f = exprFreeVars ix
+    collect e
+        | Just (_, list, ix, _) <- lookupParts scope e, closed list = exprFreeVars ix
     collect (App a b) = collect a `unionVarSet` collect b
     collect (Cast e _) = collect e
     collect (Tick _ e) = collect e
@@ -462,7 +488,7 @@ indexInputs scope = collect
 -- before passing them to the interpreter and put an Int# back in Core.
 payloadLayout :: CoreExpr -> Maybe (Id, CoreExpr, Int -> CoreExpr)
 payloadLayout e
-    | (Var f, _) <- collectArgs e
+    | (Var f, _, _) <- collectArgsTicks (not . tickishCounts) e
     , isLayoutHelper ["calcAlignment", "$wcalcAlignment"] f ||
         fromModule "Foreign.Storable.Generic.Tools.TypeFuns" ["sumArity", "$wsumArity"] f
     , closed e
@@ -511,8 +537,9 @@ offsetSubstitutionTree initial root = Right <$> go initial root
 
     go :: [OffsetScope] -> CoreExpr -> CoreM CoreExpr
     go _ e@(Var _) = pure (fromMaybe e (inScopeAll initial e))
-    go scope e@(App a b)
+    go scope e
         | Just (i, call) <- offsetLookup scope e = foldInt e i call boxedInt
+    go scope e@(App a b)
         | Just (i, call, result) <- payloadLayout e = foldInt e i call result
         | otherwise = App <$> go scope a <*> go scope b
     go scope (Cast e c) = (\x -> Cast x c) <$> go scope e
