@@ -120,8 +120,10 @@ jobs:
         run: |
           "$HOME/.ghcup/bin/ghcup" install ghc "$HCVER" || (cat "$HOME"/.ghcup/logs/*.* && false)
           HC=$("$HOME/.ghcup/bin/ghcup" whereis ghc "$HCVER")
-          HCPKG=$(echo "$HC" | sed 's#ghc$#ghc-pkg#')
-          HADDOCK=$(echo "$HC" | sed 's#ghc$#haddock#')
+          HCPKG="${HC%/*}/ghc-pkg"
+          HADDOCK="${HC%/*}/haddock"
+          "$HCPKG" --version
+          "$HADDOCK" --version
           echo "HC=$HC" >> "$GITHUB_ENV"
           echo "HCPKG=$HCPKG" >> "$GITHUB_ENV"
           echo "HADDOCK=$HADDOCK" >> "$GITHUB_ENV"
@@ -165,7 +167,7 @@ jobs:
           install-dirs user
             prefix: $CABAL_DIR
           repository hackage.haskell.org
-            url: http://hackage.haskell.org/
+            url: https://hackage.haskell.org/
           EOF
           cat >> $CABAL_CONFIG <<EOF
           program-default-options
@@ -220,7 +222,8 @@ jobs:
           if [ $((HCNUMVER >= 90000)) -ne 0 ] ; then echo "    ghc-options: -Werror=incomplete-patterns -Werror=incomplete-uni-patterns" >> cabal.project ; fi
           cat >> cabal.project <<EOF
           EOF
-          $HCPKG list --simple-output --names-only | perl -ne 'for (split /\s+/) { print "constraints: any.$_ installed\n" unless /^(derive-storable-plugin)$/; }' >> cabal.project.local
+          packages=$("$HCPKG" list --simple-output --names-only)
+          echo "$packages" | perl -ne 'for (split /\s+/) { print "constraints: any.$_ installed\n" unless /^(derive-storable-plugin)$/; }' >> cabal.project.local
           cat cabal.project
           cat cabal.project.local
       - name: dump install plan
@@ -235,6 +238,11 @@ jobs:
           restore-keys: jammy-${{ matrix.compiler }}-
       - name: install dependencies
         run: |
+          for attempt in 1 2 3; do
+            $CABAL v2-build $ARG_COMPILER $ARG_TESTS $ARG_BENCH --only-download -j2 all && break
+            [ "$attempt" -lt 3 ] || exit 1
+            sleep "$((10 * attempt))"
+          done
           $CABAL v2-build $ARG_COMPILER --disable-tests --disable-benchmarks --dependencies-only -j2 all
           $CABAL v2-build $ARG_COMPILER $ARG_TESTS $ARG_BENCH --dependencies-only -j2 all
       - name: build w/o tests
