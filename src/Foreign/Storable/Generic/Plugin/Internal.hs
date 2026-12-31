@@ -21,6 +21,7 @@ where
 import Prelude hiding ((<>))
 
 #if MIN_VERSION_GLASGOW_HASKELL(9,0,1,0)
+import GHC.Plugins (mkVarEnv, lookupVarEnv)
 import GHC.Core          (Bind(..),Expr(..), CoreExpr, CoreBind, CoreProgram, Alt, collectArgs)
 import GHC.Types.Literal (Literal(..))
 import GHC.Types.Id      (isLocalId, isGlobalId,Id, modifyInlinePragma, setInlinePragma, idInfo)
@@ -65,6 +66,7 @@ import GHC.Utils.Outputable
      punctuate, fsep)
 import GHC.Core.Opt.Monad (putMsg, putMsgS)
 #elif MIN_VERSION_GLASGOW_HASKELL(8,2,1,0)
+import GhcPlugins (mkVarEnv, lookupVarEnv)
 import CoreSyn (Bind(..),Expr(..), CoreExpr, CoreBind, CoreProgram, Alt, collectArgs)
 import Literal (Literal(..))
 import Id  (isLocalId, isGlobalId,Id, modifyInlinePragma, setInlinePragma, idInfo)
@@ -150,7 +152,7 @@ groupTypes_info flags types = do
         -- If verbosity is set, do the printing
         print_header txt = case verb of
             None  -> empty
-            other ->    text "GStorable instances will be optimised in the following order"
+            other ->    text "GStorable instances grouped by field types"
                     $+$ nest 4 txt
                     $+$ text ""
         print_layer layer ix = int ix <> text ":" <+> fsep (punctuate comma $ map ppr layer)
@@ -200,15 +202,10 @@ groupTypes flags type_order_ref guts = do
 -- Grouping and compiling GStorable CoreBinds --
 ------------------------------------------------
 
--- | Print errors related to CoreBind grouping.
--- Return the badly grouped bindings, and perhaps crash
--- the compiler.
-grouping_errors :: Flags            -- ^ Verbosity and ToCrash options
-                -> Maybe Error      -- ^ The error
-                -> CoreM [CoreBind] -- ^ Recovered bindings.
+-- | Report CoreBind grouping errors.
+grouping_errors :: Flags -> Maybe Error -> CoreM ()
 grouping_errors flags m_err = do
-   let (Flags _ to_crash) = flags
-       verb = Some
+   let (Flags verb to_crash) = flags
        crasher m_e = case m_e of
            Nothing -> return ()
            Just _  -> error "Crashing..."
@@ -219,12 +216,8 @@ grouping_errors flags m_err = do
        printer m_err = case m_err of
            Nothing  -> return ()
            Just err ->  putMsg $ print_header (pprError verb err)
-       ungroup m_e = case m_e of
-           Just (OrderingFailedBinds _ rest) -> rest
-           _                                 -> []
    printer m_err
    when to_crash $ crasher m_err
-   return $ ungroup m_err
 
 
 -- | Print the information related to found GStorable ids.
@@ -292,14 +285,17 @@ gstorableSubstitution flags type_order_ref guts = do
         (gstorable_binds,rest) = partition predicate binds
         -- Check if there are any recursives somehow
         -- The plugin won't be able to handle them.
-        (nonrecs, recs) = partition isNonRecBind gstorable_binds
+        nonrecs = filter isNonRecBind gstorable_binds
         -- Group the gstorables by nestedness
         (grouped_binds, m_err_group) = groupBindsBy methodType type_hierarchy nonrecs
 
     foundBinds_info flags methodType $ concatMap getIdsBind $ concat grouped_binds
-    -- Check for errors
-    not_grouped <- grouping_errors flags m_err_group
-    -- Compile and replace gstorable bindings
-    new_gstorables <- compileGroups flags grouped_binds rest -- perhaps return errors here ?
+    grouping_errors flags m_err_group
+    compiled <- compileGroups flags grouped_binds rest
 
-    return $ guts {mg_binds = concat [new_gstorables, not_grouped,recs,rest]}
+    -- Keep GHC's top-level scope intact. A method that could not be
+    -- simplified can still refer to local helpers defined before it.
+    let replacements = mkVarEnv [(i, b) | b@(NonRec i _) <- compiled]
+        install b@(NonRec i _) = fromMaybe b (lookupVarEnv replacements i)
+        install b = b
+    return guts {mg_binds = map install binds}

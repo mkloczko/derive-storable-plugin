@@ -4,6 +4,7 @@
 module Layout where
 
 import Control.Monad (when)
+import Data.Functor.Identity (Identity(..))
 import Data.Word
 import Foreign.Ptr (Ptr)
 import Foreign.Storable.Generic
@@ -49,6 +50,9 @@ instance GStorable Padded where
 data Inner = Inner Word8 Field Word16 deriving (Eq, Show, Generic, GStorable)
 data Outer = Outer Word16 Inner Word32 deriving (Eq, Show, Generic, GStorable)
 
+-- The dependency on Inner is hidden below a Storable wrapper.
+data Wrapped = Wrapped (Identity Inner) Word16 deriving (Eq, Show, Generic, GStorable)
+
 #ifdef GSTORABLE_SUMTYPES
 -- Exercise both sides of the nested generic sum, including subtree counts.
 data Choice = A Word16 | B Field | C Word8 | D Word16 | E Word8
@@ -61,5 +65,13 @@ data Choice = A Word16 | B Field | C Word8 | D Word16 | E Word8
 localRoundTrip :: Ptr a -> Int -> Outer -> IO Outer
 localRoundTrip p off value = do
   when (gsizeOf value /= 20 || galignment value /= 4) (fail "local layout")
+  gpokeByteOff p off value
+  gpeekByteOff p off
+
+-- Padded has no INLINE pragma. Its callers need the same protection
+-- against premature inlining as the derived defaults.
+{-# NOINLINE localPadded #-}
+localPadded :: Ptr a -> Int -> Padded -> IO Padded
+localPadded p off value = do
   gpokeByteOff p off value
   gpeekByteOff p off

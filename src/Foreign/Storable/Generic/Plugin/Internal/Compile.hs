@@ -42,8 +42,8 @@ where
 import Prelude hiding ((<>))
 
 #if MIN_VERSION_GLASGOW_HASKELL(9,0,1,0)
-import GHC.Plugins (collectArgs, exprType, nameModule_maybe, moduleName, moduleNameString,
-                     VarSet, isEmptyVarSet, emptyVarSet, unionVarSet, unionVarSets, elemVarSet)
+import GHC.Plugins (collectArgs, collectBinders, mkLams, exprType, nameModule_maybe, moduleName, moduleNameString,
+                     VarSet, isEmptyVarSet, emptyVarSet, unionVarSet, unionVarSets, elemVarSet, mkVarSet, intersectsVarSet)
 import GHC.Plugins (localiseId, setIdNotExported, mkEmptySubst, mkInScopeSet, exprFreeVars, extendVarSetList, substExpr)
 import GHC.Core (Bind(..),Expr(..), CoreExpr, CoreBind, CoreProgram, Alt(..), AltCon(..), isId, Unfolding(..))
 import GHC.Types.Literal (Literal(..))
@@ -82,8 +82,8 @@ import GHC.Core.Opt.Monad (putMsg, putMsgS)
 import GHC.Builtin.Names  (buildIdKey, augmentIdKey)
 import GHC.Builtin.Types.Prim (intPrimTy, intPrimTyCon)
 #elif MIN_VERSION_GLASGOW_HASKELL(8,2,1,0)
-import GhcPlugins (collectArgs, exprType, nameModule_maybe, moduleName, moduleNameString,
-                     VarSet, isEmptyVarSet, emptyVarSet, unionVarSet, unionVarSets, elemVarSet)
+import GhcPlugins (collectArgs, collectBinders, mkLams, exprType, nameModule_maybe, moduleName, moduleNameString,
+                     VarSet, isEmptyVarSet, emptyVarSet, unionVarSet, unionVarSets, elemVarSet, mkVarSet, intersectsVarSet)
 import GhcPlugins (localiseId, setIdNotExported, mkEmptySubst, mkInScopeSet, exprFreeVars, extendVarSetList, substExpr)
 import CoreSyn (Bind(..),Expr(..), CoreExpr, CoreBind, CoreProgram, Alt, AltCon(..), isId, Unfolding(..))
 import Literal (Literal(..))
@@ -176,7 +176,6 @@ import Literal (LitNumType(..))
 
 import Unsafe.Coerce
 
-import Data.Functor.Compose (Compose(..))
 import Data.List
 import Data.Maybe
 import Data.Either
@@ -225,7 +224,9 @@ compileExpr hsc_env expr src_span = do
 
 -- | Try to compile an expression. Perhaps return an error.
 tryCompileExpr :: Id -> CoreExpr -> CoreM (Either Error a)
-tryCompileExpr id core_expr  = do
+tryCompileExpr i e | not (closed e) =
+    return $ Left $ CompilationError (NonRec i e) [text "Expression has free local variables"]
+tryCompileExpr id core_expr = do
     hsc_env <- getHscEnv
     -- Force interpreted Int results inside the handler, before building Core.
     e_compiled <- liftIO $ try (compileExpr hsc_env core_expr (getSrcSpan id) >>= evaluate)
@@ -260,58 +261,20 @@ intToExpr t i = Lam wild $ App fun arg
           wild= mkWildValBinder t
 #endif
 
--- | For gsizeOf and galignment - calculate the variables.
+-- | Replace only a closed Int body. In particular a method can be an
+-- alias or an unapplied worker, or depend on its argument. Never interpret
+-- a function as an Int or install just the body as a complete method.
 intSubstitution :: CoreBind -> CoreM (Either Error CoreBind)
-intSubstitution b@(Rec    _) = return $ Left $ CompilationNotSupported b
-#if MIN_VERSION_GLASGOW_HASKELL(8,8,1,0)
-#endif
--- For GSTORABLE_SUMTYPES
-intSubstitution b@(NonRec id (Lam l1 l@(Lam l2 e@(Lam l3 expr)))) = do
-    -- Get HscEnv
-    hsc_env     <- getHscEnv
-    -- Try the subtitution.
-    the_integer <- tryCompileExpr id expr :: CoreM (Either Error Int)
-    let m_t      = getGStorableType (varType id)
-    case m_t of
-        Just t ->  return $ NonRec id <$> (Lam l1 <$> (Lam l2 <$> (intToExpr t <$> the_integer)))
-        Nothing ->
-            return the_integer >> return $ Left $ CompilationError b [text "Type not found"]
--- Without GSTORABLE_SUMPTYPES
-intSubstitution b@(NonRec id (Lam l1 expr)) = do
-    -- Get HscEnv
-    hsc_env     <- getHscEnv
-    -- Try the subtitution.
-    the_integer <- tryCompileExpr id expr :: CoreM (Either Error Int)
-    let m_t      = getGStorableType (varType id)
-    case m_t of
-        Just t ->  return $ NonRec id <$> (intToExpr t <$> the_integer)
-        Nothing ->
-            return the_integer >> return $ Left $ CompilationError b [text "Type not found"]
--- For GHC <= 8.6.5
-intSubstitution b@(NonRec id e@(App expr g)) = case expr of
-     Lam _ (Lam _ (Lam _ e)) -> intSubstitution $ NonRec id expr
-     App e t                 -> do
-        subs <- intSubstitution $ NonRec id e
-        case subs of
-            Right (NonRec i (Lam l1 (Lam l2 e)) ) -> return (Right $ NonRec i e)
-            err                                   -> return err
-     _                       -> intSubstitutionWorker id expr
-intSubstitution b@(NonRec id (Case _ _ _ _)) = error $ "am case"
-intSubstitution b@(NonRec id (Let _ _)) = error $ "am let"
-intSubstitution b@(NonRec id e) = error $ showSDocUnsafe $ ppr e
+intSubstitution b@(NonRec i rhs)
+    | (args, body) <- collectBinders rhs
+    , returns intTyCon body = do
+        result <- tryCompileExpr i body
+        return $ case result of
+            Right n -> Right (NonRec i (mkLams args (boxedInt n)))
+            Left (CompilationError _ err) -> Left (CompilationError b err)
+            Left err -> Left err
+intSubstitution b = return $ Left $ CompilationNotSupported b
 
-intSubstitutionWorker id expr = do
-    -- Get HscEnv
-    hsc_env     <- getHscEnv
-    -- Try the subtitution.
-    the_integer <- tryCompileExpr id expr :: CoreM (Either Error Int)
-    -- Get the type.
-    let m_t      = getGStorableType (varType id)
-    case m_t of
-        Just t ->  return $ NonRec id <$> (intToExpr t <$> the_integer)
-        -- If the compilation error occured, first return it.
-        Nothing ->
-            return the_integer >> return $ Left $ CompilationError (NonRec id expr) [text "Type not found"]
 -----------------------
 -- peek substitution --
 -----------------------
@@ -542,15 +505,15 @@ boxedInt = App (Var (dataConWorkId intDataCon)) . intLiteral
 
 -- | Substitute the offsets in a tree.
 offsetSubstitutionTree :: [OffsetScope] -> CoreExpr -> CoreM (Either Error CoreExpr)
-offsetSubstitutionTree initial root = getCompose (go initial root)
+offsetSubstitutionTree initial root = Right <$> go initial root
   where
     inputs = indexInputs initial root
 
-    go :: [OffsetScope] -> CoreExpr -> Compose CoreM (Either Error) CoreExpr
+    go :: [OffsetScope] -> CoreExpr -> CoreM CoreExpr
     go _ e@(Var _) = pure (fromMaybe e (inScopeAll initial e))
     go scope e@(App a b)
-        | Just (i, call) <- offsetLookup scope e = compile i call boxedInt
-        | Just (i, call, result) <- payloadLayout e = compile i call result
+        | Just (i, call) <- offsetLookup scope e = foldInt e i call boxedInt
+        | Just (i, call, result) <- payloadLayout e = foldInt e i call result
         | otherwise = App <$> go scope a <*> go scope b
     go scope (Cast e c) = (\x -> Cast x c) <$> go scope e
     go scope (Tick t e) = Tick t <$> go scope e
@@ -562,26 +525,29 @@ offsetSubstitutionTree initial root = getCompose (go initial root)
       where
         binding (NonRec i rhs) = NonRec i <$> go scope rhs
         binding (Rec pairs) = Rec <$> traverse (\(i, rhs) -> (,) i <$> go scope rhs) pairs
-    go scope (Case scrut b t [Alt (DataAlt con) [x] rhs])
-        | con == intDataCon
+    go scope (Case scrut b t alts)
+        | [Alt (DataAlt con) [x] rhs] <- alts
+        , con == intDataCon
         , x `elemVarSet` inputs || inlinedArity scrut
-        , closed scrut
-        = Compose $ do
+        , closed scrut = do
             value <- exprToIntVal x scrut
             case value of
-                Left err -> return (Left err)
+                Left _ -> descend
                 Right val -> do
                     let boxed = App (Var (dataConWorkId intDataCon)) (getScopeExpr val)
                         rebuild body = Case boxed b t [Alt (DataAlt con) [x] body]
-                    getCompose (rebuild <$> go (val : scope) rhs)
-    go scope (Case scrut b t alts) =
-        (\s -> Case s b t) <$> go scope scrut <*> traverse visit alts
+                    rebuild <$> go (val : scope) rhs
+        | otherwise = descend
       where
+        descend = (\s -> Case s b t) <$> go scope scrut <*> traverse visit alts
         visit (Alt a xs rhs) = Alt a xs <$> go scope rhs
     go _ e = pure e
 
-    compile :: Id -> CoreExpr -> (Int -> CoreExpr) -> Compose CoreM (Either Error) CoreExpr
-    compile i call result = Compose $ fmap (fmap result) (tryCompileExpr i call)
+    -- An index in an untaken branch may be out of bounds. A failed
+    -- projection must stay lazy, without losing other successful folds.
+    foldInt original i call result = do
+        value <- tryCompileExpr i call
+        return (either (const original) result value)
 
 -----------------
 -- compilation --
@@ -728,42 +694,43 @@ compileGroups :: Flags            -- ^ Error handling.
               -> [[CoreBind]]     -- ^ Ordered gstorable bindings.
               -> [CoreBind]       -- ^ Non-gstorable bindings, used for replacing ids.
               -> CoreM [CoreBind] -- ^ The compiled (or not) bindings.
-compileGroups flags bind_groups bind_rest = compileGroups_rec flags 0 bind_groups bind_rest [] []
+compileGroups flags groups rest = go 0 [] [] prepared
+  where
+    -- Field types alone miss dependencies through Storable wrappers and
+    -- between methods of one instance. Expand helpers once, then order
+    -- methods by the local Ids actually referenced by their Core.
+    prepared = [(b, rhs, exprFreeVars e)
+               | b <- concat groups
+               , let rhs = replaceIdsBind rest [] b
+               , NonRec _ e <- [rhs]]
 
+    go _ done failed [] = return (done ++ failed)
+    go depth done failed pending = do
+        let remaining = mkVarSet [i | (NonRec i _, _, _) <- pending]
+            (blocked, ready) = partition (\(_, _, deps) -> deps `intersectsVarSet` remaining) pending
+        if null ready
+            then do
+                let originals = [b | (b, _, _) <- blocked]
+                compileGroups_error flags depth [OrderingFailedBinds depth originals]
+                return (done ++ failed ++ originals)
+            else do
+                results <- mapM (compile done) ready
+                compileGroups_error flags depth (lefts results)
+                let skipped = [b | ((b, _, _), Left _) <- zip ready results]
+                go (depth+1) (rights results ++ done) (skipped ++ failed) blocked
 
--- | The insides of compileGroups method.
-compileGroups_rec :: Flags         -- ^ For error handling.
-                  -> Int           -- ^ Depth, useful for debugging.
-                  -> [[CoreBind]]  -- ^ Ordered GStorable bindings.
-                  -> [CoreBind]    -- ^ Other top-level bindings
-                  -> [CoreBind]    -- ^ Succesfull substitutions.
-                  -> [CoreBind]    -- ^ Unsuccesfull substitutions.
-                  -> CoreM [CoreBind] -- ^ Both successfull and unsuccesfull subtitutions.
-compileGroups_rec flags _ []       bind_rest subs not_subs = return $ concat [subs,not_subs]
-compileGroups_rec flags d (bg:bgs) bind_rest subs not_subs = do
-    let layer_replaced = map (replaceIdsBind bind_rest subs) bg
-    -- Compile and then lint.
-        compile_and_lint bind = do
-            e_compiled <- compileGStorableBind bind
-            -- Monad transformers would be nice here.
-            case e_compiled of
-                Right bind' -> lintBind bind (replaceUnfoldingBind bind')
-                _           -> return e_compiled
-    -- Compiled (or not) expressions
-    e_compiled <- mapM compile_and_lint layer_replaced
-    let errors = lefts e_compiled
-        compiled  = rights e_compiled
+    -- Diagnostics may refer to a subexpression. Always retain the entire
+    -- original binding as the fallback, including its unfolding.
+    compile done (original, expanded, deps) = do
+        let b | isEmptyVarSet deps = expanded
+              | otherwise = replaceIdsBind done [] expanded
+        result <- compileGStorableBind b
+        case result of
+            Right bind -> lintBind original (replaceUnfoldingBind bind)
+            Left err -> return (Left err)
 
-    -- Handle errors
-    not_compiled <- compileGroups_error flags d errors
-    -- Next iteration.
-    compileGroups_rec flags (d+1) bgs bind_rest (concat [compiled,subs]) (concat [not_compiled, not_subs])
-
--- | Handle errors during the compileGroups stage.
-compileGroups_error :: Flags            -- ^ Error handling
-                    -> Int              -- ^ Current iteration
-                    -> [Error]          -- ^ List of errors
-                    -> CoreM [CoreBind] -- ^ Bindings from errors.
+-- | Report errors during the compileGroups stage.
+compileGroups_error :: Flags -> Int -> [Error] -> CoreM ()
 compileGroups_error flags d errors = do
    let (Flags verb to_crash) = flags
        -- To crash handler
@@ -780,17 +747,5 @@ compileGroups_error flags d errors = do
            [] -> return ()
            -- Print with header
            ls ->  putMsg $ print_header (vcat (map (pprError verb) errs))
-       -- Get the bindings from errors.
-       ungroup err = case err of
-           (CompilationNotSupported bind)   -> Just bind
-           (CompilationError        bind _) -> Just bind
-           -- If we get Nothing, we will probably get missing symbols.
-           -- TODO: Handle such situations.
-           _                               -> Nothing
-
-   -- Print errors
    printer errors
-   -- Crash if conditions are met
    when to_crash $ crasher errors
-   -- Return bindings
-   return $ mapMaybe ungroup errors

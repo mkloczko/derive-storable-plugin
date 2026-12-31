@@ -87,7 +87,7 @@ test-suite offsets
   type:                exitcode-stdio-1.0
   hs-source-dirs:      test/Offsets
   main-is:             Main.hs
-  other-modules:       Layout
+  other-modules:       Layout, Fallback
   build-depends:       base >= 4.10 && < 5, derive-storable, derive-storable-plugin
   default-language:    Haskell2010
   if flag(sumtypes)
