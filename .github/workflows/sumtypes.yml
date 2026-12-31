@@ -1,0 +1,42 @@
+name: Sum types
+on:
+  pull_request:
+  push:
+    branches: [dev/update, master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  sumtypes:
+    name: GHC ${{ matrix.ghc }} (+sumtypes)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        ghc: ['9.6.7', '9.14.2']
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      # Use the exact source of derive-storable#12 until 0.3.1.1 is on Hackage.
+      - uses: actions/checkout@v7
+        with:
+          repository: mkloczko/derive-storable
+          ref: 13ee1bfe280dfc3bf1f864a255386e474ba22e25
+          path: library
+          persist-credentials: false
+      - uses: haskell-actions/setup@v2.11.0
+        with:
+          ghc-version: ${{ matrix.ghc }}
+          cabal-version: '3.18.1.0'
+      - name: Test both packages with sum types and lint the plugin clients
+        run: |
+          cat > cabal.project <<'PROJECT'
+          packages: . library
+          package derive-storable-plugin
+            ghc-options: -dcore-lint
+          PROJECT
+          cabal test all --flags=+sumtypes --test-show-details=direct

@@ -14,6 +14,14 @@
   indexing loops. Fold sum payload alignment and constructor counts.
   Defer inlining so callers in the instance module use the optimised
   methods too. Test both static and runtime-dependent layouts.
+* Preserve whole methods on evaluation failure and leave failed offset
+  lookups in their original branches. Order substitutions by actual Core
+  dependencies, including wrapped fields and calls within one instance.
+* Optimise concrete specialisations and local calls to handwritten methods.
+  Report skipped polymorphic methods consistently. Recognise indexing
+  loops under debug annotations and in join points.
+* Require `derive-storable >= 0.3.1.1` for `+sumtypes` and exercise sum
+  types with Core Lint in CI. Keep the existing default bounds.
 
 ## 0.2.3.7  -- 2023-05-07
 
