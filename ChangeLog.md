@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+* Correct the last two offsets of the handwritten `S2hwc` benchmark and
+  initialise Criterion reads. Check all benchmark layouts and round
+  trips against the handwritten instances.
 * Support GHC 9.8 through 9.14, including the simplifier change in 9.14.2
   ([PR #15](https://github.com/mkloczko/derive-storable-plugin/pull/15)).
 * Keep recursive helper groups in scope and give their local copies fresh

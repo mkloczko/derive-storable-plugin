@@ -55,5 +55,25 @@ main = do
 
 # Benchmarks
 
-The plugin was benchmarked using [derive-storable-benchmark](https://www.github.com/mkloczko/derive-storable-benchmark/tree/plugin) package. The benchark measures handwritten Storable instances, raw GStorable instances and optimised-by-plugin GStorable instances. The code was compiled with `-O1` optimisation flag.
+The bundled Criterion suite compares handwritten `Storable` instances,
+plain `GStorable` and plugin-optimised `GStorable` on the same fixtures.
+Each group measures `sizeOf`, `alignment`, `peek` and `poke`. The read tests
+start from a valid sample, with allocation and setup outside the timed action.
+
+Run the fixture checks before measuring performance.
+
+```sh
+cabal test derive-storable-plugin:test:handwritten-parity
+cabal bench derive-storable-plugin:bench:plugin-benchmark --enable-optimization=2
+```
+
+The test compares sizes, alignments and bytes, and checks round trips at
+both zero and nonzero offsets. It covers five products by default. To
+check every constructor of the two sum types, enable `+sumtypes` in both
+`derive-storable` and `derive-storable-plugin`.
+
+The following chart comes from the earlier
+[derive-storable-benchmark](https://www.github.com/mkloczko/derive-storable-benchmark/tree/plugin)
+suite compiled with `-O1`.
+
 ![Benchmarks](https://raw.githubusercontent.com/mkloczko/derive-storable-plugin/images/benchmarks/O1.png)

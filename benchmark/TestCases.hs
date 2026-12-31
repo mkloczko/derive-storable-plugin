@@ -8,11 +8,11 @@ import Data.Word
 import Control.DeepSeq
 
 
-data C1 = C1 Int32                 deriving (Show, Generic, GStorable, NFData)
-data C2 = C2 Int8 Int32 Int16      deriving (Show, Generic, GStorable, NFData)
-data C3 = C3 C2 Int64 C1           deriving (Show, Generic, GStorable, NFData)
-data C4 = C4 Double Int8 C3        deriving (Show, Generic, GStorable, NFData)
-data C5 = C5 Int32 C2 C4           deriving (Show, Generic, GStorable, NFData)
+data C1 = C1 Int32                 deriving (Eq, Show, Generic, GStorable, NFData)
+data C2 = C2 Int8 Int32 Int16      deriving (Eq, Show, Generic, GStorable, NFData)
+data C3 = C3 C2 Int64 C1           deriving (Eq, Show, Generic, GStorable, NFData)
+data C4 = C4 Double Int8 C3        deriving (Eq, Show, Generic, GStorable, NFData)
+data C5 = C5 Int32 C2 C4           deriving (Eq, Show, Generic, GStorable, NFData)
 
 c1_def = C1 3
 c2_def = C2 3 10 8
@@ -21,11 +21,11 @@ c4_def = C4 0.312 3 c3_def
 c5_def = C5 100 c2_def c4_def 
 
 
-data C1hw = C1hw Int32                 deriving (Show,Generic, NFData)
-data C2hw = C2hw Int8 Int32 Int16      deriving (Show,Generic, NFData)
-data C3hw = C3hw C2hw Int64 C1hw       deriving (Show,Generic, NFData)
-data C4hw = C4hw Double Int8 C3hw      deriving (Show,Generic, NFData)
-data C5hw = C5hw Int32 C2hw C4hw       deriving (Show,Generic, NFData)
+data C1hw = C1hw Int32                 deriving (Eq, Show, Generic, NFData)
+data C2hw = C2hw Int8 Int32 Int16      deriving (Eq, Show, Generic, NFData)
+data C3hw = C3hw C2hw Int64 C1hw       deriving (Eq, Show, Generic, NFData)
+data C4hw = C4hw Double Int8 C3hw      deriving (Eq, Show, Generic, NFData)
+data C5hw = C5hw Int32 C2hw C4hw       deriving (Eq, Show, Generic, NFData)
 
 c1hw_def = C1hw 3
 c2hw_def = C2hw 3 10 8
@@ -91,19 +91,19 @@ instance Storable C5hw where
 
 #ifdef GSTORABLE_SUMTYPES
 
-data S1 = S1a Int32 | S1b Int16    deriving (Show, Generic, GStorable, NFData)
+data S1 = S1a Int32 | S1b Int16    deriving (Eq, Show, Generic, GStorable, NFData)
 data S2 = S2a Int32 Int64 Int8 | S2b S1 Int8 Double
         | S2c Int32 Int8 Int16 Int8 | S2d S1 S1
-        deriving (Show, Generic, GStorable, NFData)
+        deriving (Eq, Show, Generic, GStorable, NFData)
 
 s1_def = S1a 54
 s2_def = S2b s1_def 32 1.5
 
 
-data S1hw = S1hwa Int32 | S1hwb Int16  deriving (Show,Generic, NFData)
+data S1hw = S1hwa Int32 | S1hwb Int16  deriving (Eq, Show, Generic, NFData)
 data S2hw = S2hwa Int32 Int64 Int8 | S2hwb S1hw Int8 Double
           | S2hwc Int32 Int8 Int16 Int8 | S2hwd S1hw S1hw
-          deriving (Show, Generic, NFData)
+          deriving (Eq, Show, Generic, NFData)
 
 s1hw_def = S1hwa 54
 s2hw_def = S2hwb s1hw_def 32 1.5
@@ -136,8 +136,8 @@ instance Storable S2hw where
 
             peek3 = S2hwc <$> (peekByteOff ptr (off+ 8) :: IO Int32)
                           <*> (peekByteOff ptr (off+12) :: IO  Int8)
-                          <*> (peekByteOff ptr (off+16) :: IO Int16)
-                          <*> (peekByteOff ptr (off+20) :: IO  Int8)
+                          <*> (peekByteOff ptr (off+14) :: IO Int16)
+                          <*> (peekByteOff ptr (off+16) :: IO  Int8)
 
             peek4 = S2hwd <$> (peekByteOff ptr (off+ 8) :: IO S1hw)
                           <*> (peekByteOff ptr (off+16) :: IO S1hw)
@@ -164,8 +164,8 @@ instance Storable S2hw where
         pokeByteOff ptr  off     (2 :: Word8) 
         pokeByteOff ptr (off+ 8)  a
         pokeByteOff ptr (off+12)  b
-        pokeByteOff ptr (off+16)  c
-        pokeByteOff ptr (off+24)  d
+        pokeByteOff ptr (off+14)  c
+        pokeByteOff ptr (off+16)  d
     pokeByteOff ptr off (S2hwd a b)     = do
         pokeByteOff ptr  off     (3 :: Word8) 
         pokeByteOff ptr (off+ 8)  a
