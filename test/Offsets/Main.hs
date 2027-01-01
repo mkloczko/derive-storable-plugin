@@ -131,6 +131,11 @@ fallbackWalk (x:xs) i
 validDelta :: Int -> Int
 validDelta = ([calcOffsets [(staticSize, 1), (1, 1)] !! 1] !!)
 
+-- The simplifier can eta-expand a named partial selector.
+{-# NOINLINE chooseDelta #-}
+chooseDelta :: Int -> Int
+chooseDelta = (calcOffsets [(1, 1), (1, 1)] !!)
+
 -- A failed lookup and opaque indices must stay in their own branches
 -- without preventing the last, static lookup from folding.
 newtype Guarded = Guarded Word8 deriving (Eq, Show)
@@ -146,7 +151,9 @@ instance GStorable Guarded where
               | off == 3 = offsets !! (calcOffsets [(runtimeIndex 1, 1), (1, 1)] !! 1)
               | off == 4 = customWalk offsets 1
               | off == 5 = fallbackWalk offsets 2
-              | otherwise = validDelta (off - 6)
+              | off == 6 = chooseDelta (calcAlignment [runtimeIndex 2] - 1)
+              | off == 7 = offsets !! (if calcAlignment [runtimeIndex 2] == 2 then 1 else 0)
+              | otherwise = validDelta (off - 8)
         -- The byte offset follows the index and the pointer.
         readers = [\_ _ -> return (Guarded 0), \q i -> Guarded <$> peekByteOff q i]
         tag = calcAlignment [runtimeIndex 2] - 1
@@ -258,7 +265,7 @@ type IdentityPair = Pair (Identity (Identity Byte))
 checkIdentity = checkRoundTrip :: Ptr IdentityPair -> Int -> (Int, Int) -> IdentityPair -> IO ()
 
 checkSmall :: IO ()
-checkSmall = do
+checkSmall =
   allocaBytesAligned 8 4 $ \p -> do
     forM_ [Selected 0 51, Selected 1 73, Selected 2 98] $ \x -> do
       fillBytes p 0x5a 8
@@ -273,6 +280,10 @@ checkSmall = do
     expect 1 =<< readIORef accesses
     expect tracked =<< gpeekByteOff p 2
     expect 2 =<< readIORef accesses
+
+checkPairs :: IO ()
+checkPairs =
+  allocaBytesAligned 8 4 $ \p -> do
     let pair = Pair (Byte 1) 2
     expect 2 (gsizeOf pair)
     expect 1 (galignment pair)
@@ -290,8 +301,12 @@ checkSmall = do
     gpokeByteOff p 2 other
     expect (90 :: Word8) =<< peekByteOff p 4
     expect other =<< gpeekByteOff p 2
-    forM_ [1..6] $ \off -> do
-      fillBytes p 0x5a 8
+
+checkIndices :: IO ()
+checkIndices = do
+  allocaBytesAligned 12 4 $ \p -> do
+    forM_ [1..8] $ \off -> do
+      fillBytes p 0x5a 12
       let value = Guarded (fromIntegral off)
       gpokeByteOff p off value
       expect value =<< gpeekByteOff p off
@@ -472,6 +487,8 @@ main = do
   expect 1 (gsizeOf (Late 0))
   expect 1 (galignment (Late 0))
   checkSmall
+  checkPairs
+  checkIndices
   checkWide
   checkProducts
   checkLocal

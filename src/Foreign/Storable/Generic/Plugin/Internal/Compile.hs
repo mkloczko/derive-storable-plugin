@@ -191,6 +191,13 @@ import Unsafe.Coerce
 
 import Data.List
 import Data.Maybe
+#if MIN_VERSION_GLASGOW_HASKELL(9,2,0,0)
+import GHC.Core.Map.Expr (emptyCoreMap, extendCoreMap, lookupCoreMap)
+#elif MIN_VERSION_GLASGOW_HASKELL(9,0,0,0)
+import GHC.Core.Map (emptyCoreMap, extendCoreMap, lookupCoreMap)
+#else
+import TrieMap (emptyCoreMap, extendCoreMap, lookupCoreMap)
+#endif
 import Data.Either
 import Data.IORef
 import Debug.Trace
@@ -578,13 +585,31 @@ indexInputs scope = collect
         unionVarSets (map collect (e : [rhs | Alt _ _ rhs <- alts]))
     collect _ = emptyVarSet
 
+-- A handwritten method can also use calcAlignment to select a field.
+-- Restrict payload folds to lists from the instance layouts. Matching
+-- modulo binder names also covers copies made by the simplifier.
+knownAlignments :: [CoreExpr] -> CoreExpr -> Bool
+knownAlignments layouts = known
+  where
+    known xs = isJust (lookupCoreMap table (stripTicksE (const True) xs))
+    table = foldl' record emptyCoreMap (map (stripTicksE (const True)) layouts)
+    record m (App a b)
+        | Var f <- a, isLayoutHelper ["calcAlignment", "$wcalcAlignment"] f
+        = record (extendCoreMap m b ()) b
+        | otherwise = record (record m a) b
+    record m (Lam _ x) = record m x
+    record m (Cast x _) = record m x
+    record m (Let b x) = foldl' record m (x : getExprsBind b)
+    record m (Case x _ _ alts) = foldl' record (record m x) [rhs | Alt _ _ rhs <- alts]
+    record m _ = m
+
 -- Sums need the payload alignment and the number of tags in each
 -- subtree. Some compilers expose the Int# workers. Box their results
 -- before passing them to the interpreter and put an Int# back in Core.
-payloadLayout :: CoreExpr -> Maybe (Id, CoreExpr, Int -> CoreExpr)
-payloadLayout e
-    | (Var f, _, _) <- collectArgsTicks (not . tickishCounts) e
-    , isLayoutHelper ["calcAlignment", "$wcalcAlignment"] f ||
+payloadLayout :: (CoreExpr -> Bool) -> CoreExpr -> Maybe (Id, CoreExpr, Int -> CoreExpr)
+payloadLayout known e
+    | (Var f, args, _) <- collectArgsTicks (not . tickishCounts) e
+    , (isLayoutHelper ["calcAlignment", "$wcalcAlignment"] f && any known args) ||
         fromModule "Foreign.Storable.Generic.Tools.TypeFuns" ["sumArity", "$wsumArity"] f
     , closed e
     = case splitTyConApp_maybe (exprType e) of
@@ -641,15 +666,15 @@ boxedInt = App (Var (dataConWorkId intDataCon)) . intLiteral
 
 -- | Substitute the offsets in a tree.
 offsetSubstitutionTree :: [OffsetScope] -> CoreExpr -> CoreM (Either Error CoreExpr)
-offsetSubstitutionTree initial root = Right <$> rewriteOffsets id (const (return ())) (return ()) initial root
+offsetSubstitutionTree initial root = Right <$> rewriteOffsets (const False) id (const (return ())) (return ()) initial root
 
 -- Only the interpreter needs a closed expression. Install edits in the
 -- original tree, keeping references to shared top-level definitions.
 -- Visit floated helpers in their own bindings, even when GHC has floated
 -- an entire lookup or the worker of a method out of the method body.
-rewriteOffsets :: (CoreExpr -> CoreExpr) -> (Id -> CoreM ()) -> CoreM ()
+rewriteOffsets :: (CoreExpr -> Bool) -> (CoreExpr -> CoreExpr) -> (Id -> CoreM ()) -> CoreM ()
                -> [OffsetScope] -> CoreExpr -> CoreM CoreExpr
-rewriteOffsets expand visitHelper changed initial root = go initial root
+rewriteOffsets known expand visitHelper changed initial root = go initial root
   where
     -- Only the dependency scan looks through counting ticks. In an HPC
     -- build a tick on a shared offsets list can hide the outer lookup.
@@ -667,7 +692,7 @@ rewriteOffsets expand visitHelper changed initial root = go initial root
                 Nothing | isOffsets (stripTicksTopE (const True) list) -> pure e
                         | otherwise -> visitList scope e
     go scope e@(App a b)
-        | Just (i, call, result) <- payloadLayout (expand e) = foldInt e i call result
+        | Just (i, call, result) <- payloadLayout known (expand e) = foldInt e i call result
         | otherwise = App <$> go scope a <*> go scope b
     go scope (Cast e c) = (\x -> Cast x c) <$> go scope e
     go scope (Tick t e) = Tick t <$> go scope e
@@ -881,7 +906,7 @@ compileGroupsWithRoots roots flags groups rest = do
     compileGroups_error flags 0 (map CompilationNotSupported recursive)
     edits <- liftIO $ newIORef (emptyVarSet, emptyVarSet, [])
     compiled <- go edits 0 [] recursive prepared
-    mapM_ (visit edits compiled) (filter isOffsetMethod roots)
+    mapM_ (visit edits (rewriter compiled)) (filter isOffsetMethod roots)
     (_, _, results) <- liftIO $ readIORef edits
     compileGroups_error flags 0 (lefts results)
     return (compiled ++ rights results)
@@ -897,6 +922,13 @@ compileGroupsWithRoots roots flags groups rest = do
                , let rhs = replaceIdsBind rest [] b
                , NonRec _ e <- [rhs]]
 
+    -- Each dependency layer shares its set of static alignments.
+    rewriter done = rewriteOffsets known (replaceIds done rest)
+      where
+        known = knownAlignments
+            [replaceIds done [] rhs | (NonRec i _, NonRec _ rhs, _) <- prepared
+                                    , not (isOffsetMethod i)]
+
     go _ _ done failed [] = return (done ++ failed)
     go edits depth done failed pending = do
         let remaining = mkVarSet [i | (NonRec i _, _, _) <- pending]
@@ -907,7 +939,7 @@ compileGroupsWithRoots roots flags groups rest = do
                 compileGroups_error flags depth [OrderingFailedBinds depth originals]
                 return (done ++ failed ++ originals)
             else do
-                results <- mapM (compile edits done) ready
+                results <- mapM (compile edits done (rewriter done)) ready
                 compileGroups_error flags depth (lefts results)
                 let skipped = [b | ((b, _, _), Left _) <- zip ready results]
                 go edits (depth+1) (rights results ++ done) (skipped ++ failed) blocked
@@ -915,13 +947,13 @@ compileGroupsWithRoots roots flags groups rest = do
     -- A helper may be used by several methods and by ordinary code.
     -- Mark it before descending so recursive calls keep their binders.
     -- Only refresh unfoldings for methods and helpers with edits.
-    visit edits done i
+    visit edits rewrite i
         | Just rhs <- lookupVarEnv helpers i = do
             (seen, _, _) <- liftIO $ readIORef edits
             unless (i `elemVarSet` seen) $ do
                 liftIO $ modifyIORef' edits (\(s, ids, bs) -> (extendVarSet s i, ids, bs))
                 changed <- liftIO $ newIORef False
-                rhs' <- rewriteOffsets (replaceIds done rest) (visit edits done)
+                rhs' <- rewrite (visit edits rewrite)
                            (liftIO $ writeIORef changed True) [] rhs
                 update <- liftIO $ readIORef changed
                 -- A stable unfolding can still contain the original lookups
@@ -937,11 +969,11 @@ compileGroupsWithRoots roots flags groups rest = do
 
     -- Diagnostics may refer to a subexpression. Always retain the entire
     -- original binding as the fallback, including its unfolding.
-    compile edits done (original@(NonRec i rhs), _, _)
+    compile edits _ rewrite (original@(NonRec i rhs), _, _)
         | isOffsetMethod i = do
-            rhs' <- rewriteOffsets (replaceIds done rest) (visit edits done) (return ()) [] rhs
+            rhs' <- rewrite (visit edits rewrite) (return ()) [] rhs
             lintInScope scope original (replaceUnfoldingBind (NonRec i rhs'))
-    compile _ done (original, expanded, deps) = do
+    compile _ done _ (original, expanded, deps) = do
         let b | isEmptyVarSet deps = expanded
               | otherwise = replaceIdsBind done [] expanded
         case b of
