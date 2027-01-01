@@ -156,7 +156,15 @@ instance GStorable Guarded where
               | off == 5 = fallbackWalk offsets 2
               | off == 6 = chooseDelta (calcAlignment [runtimeIndex 2] - 1)
               | off == 7 = offsets !! (if calcAlignment [runtimeIndex 2] == 2 then 1 else 0)
-              | otherwise = validDelta (off - 8)
+              -- Inlining (!!) can float its index and the negative
+              -- check into two separate helpers.
+              | off == 8 = inline (!!) (calcOffsets [(1, 1), (off, 1)])
+                             (calcOffsets [(runtimeIndex 1, 1), (2, 1)] !! 1)
+              -- Under -fhpc the section can hide beneath counting ticks.
+              | off == 9 = let get = (offsets !!)
+                               ix = calcOffsets [(runtimeIndex 1, 1), (3, 1)] !! 1
+                           in get ix + 2 * get (1 - ix)
+              | otherwise = validDelta (off - 10)
         -- The byte offset follows the index and the pointer.
         readers = [\_ _ -> return (Guarded 0), \q i -> Guarded <$> peekByteOff q i]
         tag = calcAlignment [runtimeIndex 2] - 1
@@ -307,9 +315,9 @@ checkPairs =
 
 checkIndices :: IO ()
 checkIndices = do
-  allocaBytesAligned 12 4 $ \p -> do
-    forM_ [1..8] $ \off -> do
-      fillBytes p 0x5a 12
+  allocaBytesAligned 16 4 $ \p -> do
+    forM_ [1..10] $ \off -> do
+      fillBytes p 0x5a 16
       let value = Guarded (fromIntegral off)
       gpokeByteOff p off value
       expect value =<< gpeekByteOff p off
