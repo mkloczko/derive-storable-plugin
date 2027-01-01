@@ -527,9 +527,13 @@ indexOperand scope = operand
 indexInputs :: [OffsetScope] -> CoreExpr -> VarSet
 indexInputs scope = collect
   where
+    -- Visit the same list cells as the rewriter. A nested index can
+    -- have an argument unboxed outside its own lookup.
     collect e
         | Just (_, list, ix, _) <- lookupParts scope e
-        , isOffsets list || isConsList list = exprFreeVars ix
+        , let cells = isConsList list
+        , cells || isOffsets list =
+            if cells then exprFreeVars ix `unionVarSet` collect list else exprFreeVars ix
     collect (App a b) = collect a `unionVarSet` collect b
     collect (Cast e _) = collect e
     collect (Tick _ e) = collect e

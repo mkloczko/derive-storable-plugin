@@ -126,7 +126,7 @@ instance GStorable Guarded where
     in Guarded <$> peekByteOff p (off + delta)
   gpokeByteOff p off (Guarded x) = pokeByteOff p (off + 1) x
 
--- The tag is dynamic, but both candidate field offsets are static.
+-- A dynamic tag selects two static offsets and one dynamic offset.
 data Selected = Selected Word8 Word8 deriving (Eq, Show)
 
 -- This is a separate recursive top-level worker on older GHCs.
@@ -135,14 +135,18 @@ selectedOffset 0 = calcOffsets [(staticSize, 1), (1, 1), (1, 1)] !! 2
 selectedOffset tag = 2 + selectedOffset (tag - 1)
 
 instance GStorable Selected where
-  gsizeOf _ = 5
+  gsizeOf _ = 7
   galignment _ = 1
   gpeekByteOff p off = do
     tag <- peekByteOff p off
     let small = calcOffsets [(staticSize + 1, 1), (1, 1)] !! 1
         wide  = calcOffsets [(staticSize + 3, 1), (1, 1)] !! 1
-        field = [small, wide] !! fromIntegral tag
+        -- Keep the index inside a list element lazy too.
+        ix = calcAlignment [runtimeIndex 2] + fromIntegral tag - 1
+        other = calcOffsets [(2, 1), (2, 1), (2, 1), (1, 1)] !! ix
+        field = [small, wide, other] !! fromIntegral tag
     Selected tag <$> peekByteOff p (off + field)
+  gpokeByteOff _ _ (Selected tag _) | tag > 2 = fail "invalid tag"
   gpokeByteOff p off (Selected tag x) = do
     pokeByteOff p off tag
     pokeByteOff p (off + selectedOffset tag) x
@@ -197,10 +201,10 @@ checkIdentity = checkRoundTrip :: Ptr IdentityPair -> Int -> (Int, Int) -> Ident
 checkSmall :: IO ()
 checkSmall = do
   allocaBytesAligned 8 4 $ \p -> do
-    forM_ [Selected 0 51, Selected 1 73] $ \x -> do
+    forM_ [Selected 0 51, Selected 1 73, Selected 2 98] $ \x -> do
       fillBytes p 0x5a 8
-      gpokeByteOff p 2 x
-      expect x =<< gpeekByteOff p 2
+      gpokeByteOff p 1 x
+      expect x =<< gpeekByteOff p 1
     let tracked = Tracked (Byte 70) (Counted 51)
     gpokeByteOff p 2 tracked
     expect (51 :: Word8) =<< peekByteOff p 3
