@@ -198,15 +198,22 @@ deferInlining deferred guts = do
         = zapIdOccInfo i
         | otherwise = i
 
+-- On older GHCs, specialising a caller can put otherwise independent
+-- methods in one recursive group. Keep the group intact.
+exposeImportedMethods :: CoreBind -> CoreBind
+exposeImportedMethods (NonRec i rhs) = NonRec i (exposeImportedMethod i rhs)
+exposeImportedMethods (Rec pairs) = Rec [(i, exposeImportedMethod i rhs) | (i, rhs) <- pairs]
+
 -- A newtype method can be an imported method under a cast. GHC can
 -- also float the alias out of the cast, e.g. under coverage ticks.
 -- Expose one unconditional INLINE unfolding after specialisation so
 -- the simplifier can reveal the layout calculations before substitution.
-exposeImportedMethod :: CoreBind -> CoreBind
-exposeImportedMethod (NonRec i rhs)
+exposeImportedMethod :: Id -> CoreExpr -> CoreExpr
+exposeImportedMethod i rhs
     | isGStorableMethodId i
     , isJust (getConcreteGStorableType (varType i))
-    = NonRec i (go rhs)
+    = go rhs
+    | otherwise = rhs
   where
     go (Tick t e) = Tick t (go e)
     go (Cast e co) = Cast (go e) co
@@ -216,7 +223,6 @@ exposeImportedMethod (NonRec i rhs)
         , isInlinePragma pragma, isAlwaysActive (inlinePragmaActivation pragma)
         , CoreUnfolding{uf_tmpl = template} <- idUnfolding f = template
     go e = e
-exposeImportedMethod b = b
 
 putPasses :: Flags -> [CoreToDo] -> Int -> Int -> CoreM [CoreToDo]
 putPasses flags todos ph0 sp = do
@@ -230,7 +236,7 @@ putPasses flags todos ph0 sp = do
             reportSkippedMethods flags guts
             exposeSpecialised guts >>= deferInlining deferred
         special = CoreDoPluginPass "GStorable - defer specialisations" $ \guts ->
-            deferInlining deferred guts {mg_binds = map exposeImportedMethod (mg_binds guts)}
+            deferInlining deferred guts {mg_binds = map exposeImportedMethods (mg_binds guts)}
         new_todos = prepare : concat [before_spec, [special, ordering], before_ph0, [substitute], after_ph0]
     return new_todos
 

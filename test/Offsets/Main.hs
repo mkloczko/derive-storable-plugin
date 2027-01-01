@@ -11,6 +11,7 @@ import Data.Word
 import External (External(..), ImportedField(..))
 import Foreign.Marshal.Alloc (allocaBytesAligned)
 import Foreign.Marshal.Utils (fillBytes)
+import Foreign.Ptr (Ptr)
 import Foreign.Storable.Generic (GStorable (..), Storable (..))
 import Foreign.Storable.Generic.Tools (calcOffsets)
 import Fallback (Late(..))
@@ -26,6 +27,17 @@ expect want got = unless (want == got) (fail ("expected " ++ show want ++ ", got
 newtype Imported = Imported External
   deriving stock (Eq, Show)
   deriving newtype GStorable
+
+data WithImported = WithImported Word8 Imported Word8 deriving (Eq, Show, Generic)
+instance GStorable WithImported
+
+-- Specialising a polymorphic caller in this module can put Imported's
+-- methods in a recursive group on GHC 9.4 and earlier.
+checkRoundTrip :: (Eq a, Show a, Storable a) => Ptr b -> Int -> (Int, Int) -> a -> IO ()
+checkRoundTrip p off layout x = do
+  expect layout (sizeOf x, alignment x)
+  pokeByteOff p off x
+  expect x =<< peekByteOff p off
 
 -- A custom method can also use calcOffsets. Both expressions below
 -- produce the supplied byte offset, but one list and one index depend
@@ -145,6 +157,16 @@ main = do
     expect (0x1234 :: Word32) =<< peekByteOff p off
     expect (6 :: Word8) =<< peekByteOff p (off + 4)
     expect imported =<< gpeekByteOff p off
+
+    checkRoundTrip p off (8, 4) imported
+    let enclosing = WithImported 1 imported 8
+    fillBytes p 0x5a 32
+    checkRoundTrip p off (16, 4) enclosing
+    expect (1 :: Word8) =<< peekByteOff p off
+    expect (0x1234 :: Word32) =<< peekByteOff p (off + 4)
+    expect (6 :: Word8) =<< peekByteOff p (off + 8)
+    expect (8 :: Word8) =<< peekByteOff p (off + 12)
+    expect (0x5a :: Word8) =<< peekByteOff p (off + 16)
 
     expect 20 (sizeOf value)
     expect 4 (alignment value)

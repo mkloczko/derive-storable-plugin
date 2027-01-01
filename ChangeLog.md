@@ -21,7 +21,8 @@
   Report skipped polymorphic methods consistently. Recognise indexing
   loops under debug annotations and in join points.
 * Fold layouts for newtypes deriving `GStorable` and for records containing
-  them. Handle both local methods and imported `INLINE` methods.
+  them. Handle local methods and imported `INLINE` methods, including those
+  grouped recursively when GHC specialises a caller.
 * Require `derive-storable >= 0.3.1.1` for `+sumtypes` and exercise sum
   types with Core Lint in CI. Keep the existing default bounds.
 
