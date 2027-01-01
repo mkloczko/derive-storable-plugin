@@ -36,6 +36,12 @@ newtype ImportedSpecial = ImportedSpecial (ExternalPair ImportedField)
   deriving stock (Eq, Show)
   deriving newtype GStorable
 
+-- When all lookups float out of the specialised body, its INLINE
+-- unfolding must also use the folded offsets.
+newtype ImportedIdentity = ImportedIdentity (ExternalPair (Identity ImportedField))
+  deriving stock (Eq, Show)
+  deriving newtype GStorable
+
 newtype ImportedNested = ImportedNested Envelope
   deriving stock (Eq, Show)
   deriving newtype GStorable
@@ -388,6 +394,12 @@ checkImports =
     checkRoundTrip p off (8, 4) special
     expect (42 :: Word32) =<< peekByteOff p off
     expect (6 :: Word8) =<< peekByteOff p (off + 4)
+
+    let identity = ImportedIdentity (ExternalPair (Identity (ImportedField 71)) 9)
+    fillBytes p 0x5a 32
+    checkRoundTrip p off (8, 4) identity
+    expect (71 :: Word32) =<< peekByteOff p off
+    expect (9 :: Word8) =<< peekByteOff p (off + 4)
 
     let nested = NestedExternal 2 external 0x7654
         envelope = Envelope 17 (Request nested 39)

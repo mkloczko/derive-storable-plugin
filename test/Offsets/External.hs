@@ -7,6 +7,7 @@ module External
     , Request(..), Envelope(..), ExternalPair(..)
     ) where
 
+import Data.Functor.Identity (Identity)
 import Data.Word
 import Foreign.Storable.Generic
 import GHC.Generics (Generic)
@@ -45,3 +46,4 @@ data Envelope = Envelope Word32 Request deriving (Eq, Show, Generic, GStorable)
 data ExternalPair a = ExternalPair a Word8 deriving (Eq, Show, Generic)
 instance Storable a => GStorable (ExternalPair a) where
   {-# SPECIALIZE instance GStorable (ExternalPair ImportedField) #-}
+  {-# SPECIALIZE instance GStorable (ExternalPair (Identity ImportedField)) #-}

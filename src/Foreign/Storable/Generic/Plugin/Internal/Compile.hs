@@ -851,9 +851,9 @@ compileGroups :: Flags            -- ^ Error handling.
               -> CoreM [CoreBind] -- ^ The compiled (or not) bindings.
 compileGroups flags groups rest = do
     compileGroups_error flags 0 (map CompilationNotSupported recursive)
-    edits <- liftIO $ newIORef (emptyVarSet, [])
+    edits <- liftIO $ newIORef (emptyVarSet, emptyVarSet, [])
     compiled <- go edits 0 [] recursive prepared
-    (_, results) <- liftIO $ readIORef edits
+    (_, _, results) <- liftIO $ readIORef edits
     compileGroups_error flags 0 (lefts results)
     return (compiled ++ rights results)
   where
@@ -888,18 +888,22 @@ compileGroups flags groups rest = do
     -- Only refresh unfoldings for methods and helpers with edits.
     visit edits done i
         | Just rhs <- lookupVarEnv helpers i = do
-            (seen, _) <- liftIO $ readIORef edits
+            (seen, _, _) <- liftIO $ readIORef edits
             unless (i `elemVarSet` seen) $ do
-                liftIO $ modifyIORef' edits (\(s, bs) -> (extendVarSet s i, bs))
+                liftIO $ modifyIORef' edits (\(s, ids, bs) -> (extendVarSet s i, ids, bs))
                 changed <- liftIO $ newIORef False
                 rhs' <- rewriteOffsets (replaceIds done rest) (visit edits done)
                            (liftIO $ writeIORef changed True) [] rhs
                 update <- liftIO $ readIORef changed
-                -- A cast worker can still have the original INLINE
-                -- unfolding even if all lookups floated out of its RHS.
-                when (update || isOffsetMethod i) $ do
+                -- A stable unfolding can still contain the original lookups
+                -- after they float into separate bindings. Refresh callers
+                -- of edited helpers as well as the method workers themselves.
+                (_, updated, _) <- liftIO $ readIORef edits
+                when (update || isOffsetMethod i || exprFreeVars rhs `intersectsVarSet` updated) $ do
                     result <- lintInScope scope (NonRec i rhs) (replaceUnfoldingBind (NonRec i rhs'))
-                    liftIO $ modifyIORef' edits (\(s, bs) -> (s, result : bs))
+                    let record (s, ids, bs) =
+                            (s, if isRight result then extendVarSet ids i else ids, result : bs)
+                    liftIO $ modifyIORef' edits record
         | otherwise = return ()
 
     -- Diagnostics may refer to a subexpression. Always retain the entire
