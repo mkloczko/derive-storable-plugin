@@ -26,6 +26,9 @@ import Specialised (Chunk(..), Layer(..))
 import System.Environment (lookupEnv, setEnv)
 import System.IO.Unsafe (unsafePerformIO)
 
+-- GHC 9.6.7 can exhaust its simplifier budget specialising this
+-- assertion under -prof -fprof-auto-exported, even without the plugin.
+{-# NOINLINE expect #-}
 expect :: (Eq a, Show a) => a -> a -> IO ()
 expect want got = unless (want == got) (fail ("expected " ++ show want ++ ", got " ++ show got))
 
