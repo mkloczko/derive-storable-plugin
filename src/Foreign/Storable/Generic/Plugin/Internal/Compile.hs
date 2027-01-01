@@ -601,16 +601,31 @@ selector :: [OffsetScope] -> CoreExpr -> Bool
 selector scope = snd . indexInfo scope
 
 -- Case-of-case can turn a conditional index into a choice between
--- lookups with different literal indices. The selected offset may
--- itself be unboxed before it is added to the pointer.
+-- lookups, possibly followed by unboxing the selected offset. If the
+-- index is the same in every branch, the condition only selects a
+-- list. An offset used in that condition can still be folded.
 choosesIndex :: [OffsetScope] -> [Alt Id] -> Bool
-choosesIndex scope alts@(_:_:_) = all lookupBranch alts
+choosesIndex scope alts@(_:_:_) = case traverse lookupBranch alts of
+    Just ((ix, local) : rest) ->
+        let first = extendCoreMap emptyCoreMap ix ()
+            differs (i, bound) = bound || isNothing (lookupCoreMap first i)
+        in local || any differs rest
+    _ -> False
   where
-    lookupBranch (Alt _ _ rhs) = lookupResult rhs
+    lookupBranch (Alt _ xs rhs) = do
+        (_, _, ix, _) <- lookupResult rhs
+        -- Alternatives may reuse uniques for distinct binders.
+        let free = exprFreeVars ix
+        return (literal ix, any (`elemVarSet` free) xs)
+    -- Separate branches can refer to distinct floated copies of I# n.
+    literal (Var i)
+        | CoreUnfolding{uf_tmpl = arg@(App (Var box) (Lit _))} <- unfoldingInfo (idInfo i)
+        , box == dataConWorkId intDataCon = arg
+    literal e = e
     lookupResult (Tick _ e) = lookupResult e
     lookupResult (Cast e _) = lookupResult e
     lookupResult (Case e _ _ _) = lookupResult e
-    lookupResult e = isJust (lookupParts scope (stripTicksE (const True) e))
+    lookupResult e = lookupParts scope (stripTicksE (const True) e)
 choosesIndex _ _ = False
 
 -- Collect both the index dependencies and whether the expression is a

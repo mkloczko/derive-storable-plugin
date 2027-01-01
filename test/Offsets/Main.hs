@@ -204,7 +204,7 @@ smallOffset = calcOffsets [(staticSize + 1, 1), (1, 1)] !! 1
 -- This caller uses the same constant to choose between two lookups.
 -- It is outside the call graph of the instance.
 selectedEnd :: [Int] -> Int
-selectedEnd xs = if smallOffset == 2 then xs !! 0 else reverse xs !! 0
+selectedEnd xs = if smallOffset == 2 then xs !! 0 else xs !! 1
 
 instance GStorable Selected where
   gsizeOf _ = 7
@@ -215,12 +215,20 @@ instance GStorable Selected where
         -- Keep the index inside a list element lazy too.
         ix = calcAlignment [runtimeIndex 2] - fromIntegral tag
         other = reverse (calcOffsets [(2, 1), (2, 1), (2, 1), (1, 1)]) !! ix
-        field = reverse [other, wide, smallOffset] !! fromIntegral tag
+        -- Choosing the list leaves the index unchanged. The shared
+        -- offset used in the test must still fold.
+        fields = [other, wide, smallOffset]
+        field | wide == 4 = reverse fields !! fromIntegral tag
+              | otherwise = fields !! fromIntegral tag
     Selected tag <$> peekByteOff p (off + field)
   gpokeByteOff _ _ (Selected tag _) | tag > 2 = fail "invalid tag"
   gpokeByteOff p off (Selected tag x) = do
     pokeByteOff p off tag
-    pokeByteOff p (off + selectedOffset tag) x
+    -- GHC can float out two different bindings for the same zero.
+    let fields = [selectedOffset tag, 1]
+        field | smallOffset == 2 = fields !! 0
+              | otherwise = reverse fields !! 0
+    pokeByteOff p (off + field) x
 
 -- A polymorphic dictionary and its concrete specialisation coexist.
 -- The static layout must disappear from the specialised methods.
