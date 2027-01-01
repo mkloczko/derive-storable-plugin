@@ -48,7 +48,7 @@ import GHC.Types.Tickish (tickishCounts)
 import GHC.Plugins (tickishCounts)
 #endif
 import GHC.Plugins (collectArgsTicks, stripTicksTopE, stripTicksE, exprOkForSpeculation)
-import GHC.Plugins (bindersOfBinds, mkVarEnv, lookupVarEnv, extendVarSet)
+import GHC.Plugins (bindersOfBinds, flattenBinds, mkVarEnv, lookupVarEnv, extendVarSet)
 import GHC.Plugins (collectArgs, exprType, nameModule_maybe, moduleName, moduleNameString,
                      VarSet, isEmptyVarSet, emptyVarSet, unionVarSet, unionVarSets, elemVarSet, mkVarSet, intersectsVarSet)
 import GHC.Plugins (localiseId, setIdNotExported, mkEmptySubst, mkInScopeSet, exprFreeVars, extendVarSetList, substExpr)
@@ -91,7 +91,7 @@ import GHC.Builtin.Names  (buildIdKey, augmentIdKey)
 import GHC.Builtin.Types.Prim (intPrimTy, intPrimTyCon)
 #elif MIN_VERSION_GLASGOW_HASKELL(8,2,1,0)
 import GhcPlugins (collectArgsTicks, stripTicksTopE, stripTicksE, tickishCounts, exprOkForSpeculation)
-import GhcPlugins (bindersOfBinds, mkVarEnv, lookupVarEnv, extendVarSet)
+import GhcPlugins (bindersOfBinds, flattenBinds, mkVarEnv, lookupVarEnv, extendVarSet)
 import GhcPlugins (collectArgs, exprType, nameModule_maybe, moduleName, moduleNameString,
                      VarSet, isEmptyVarSet, emptyVarSet, unionVarSet, unionVarSets, elemVarSet, mkVarSet, intersectsVarSet)
 import GhcPlugins (localiseId, setIdNotExported, mkEmptySubst, mkInScopeSet, exprFreeVars, extendVarSetList, substExpr)
@@ -857,7 +857,7 @@ compileGroups flags groups rest = do
     -- methods by the local Ids actually referenced by their Core.
     (methods, recursive) = partition isNonRecBind (concat groups)
     scope = bindersOfBinds (rest ++ methods ++ recursive)
-    helpers = mkVarEnv [(i, e) | NonRec i e <- rest]
+    helpers = mkVarEnv (flattenBinds rest)
     prepared = [(b, rhs, exprFreeVars e)
                | b <- methods
                , let rhs = replaceIdsBind rest [] b
@@ -879,7 +879,8 @@ compileGroups flags groups rest = do
                 go edits (depth+1) (rights results ++ done) (skipped ++ failed) blocked
 
     -- A helper may be used by several methods and by ordinary code.
-    -- Keep it shared and only replace its unfolding if a fold succeeded.
+    -- Mark it before descending so recursive calls keep their binders.
+    -- Only replace its unfolding if a fold succeeded.
     visit edits done i
         | Just rhs <- lookupVarEnv helpers i = do
             (seen, _) <- liftIO $ readIORef edits

@@ -254,7 +254,8 @@ gstorableSubstitution flags type_order_ref guts = do
 
     -- Keep GHC's top-level scope intact. A method that could not be
     -- simplified can still refer to local helpers defined before it.
-    let replacements = mkVarEnv [(i, b) | b@(NonRec i _) <- compiled]
-        install b@(NonRec i _) = fromMaybe b (lookupVarEnv replacements i)
-        install b = b
+    let replacements = mkVarEnv [(i, (i, rhs)) | NonRec i rhs <- compiled]
+        replace pair@(i, _) = fromMaybe pair (lookupVarEnv replacements i)
+        install (NonRec i rhs) = uncurry NonRec (replace (i, rhs))
+        install (Rec pairs) = Rec (map replace pairs)
     return guts {mg_binds = map install binds}

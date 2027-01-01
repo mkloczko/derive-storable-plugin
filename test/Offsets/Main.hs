@@ -129,6 +129,11 @@ instance GStorable Guarded where
 -- The tag is dynamic, but both candidate field offsets are static.
 data Selected = Selected Word8 Word8 deriving (Eq, Show)
 
+-- This is a separate recursive top-level worker on older GHCs.
+selectedOffset :: Word8 -> Int
+selectedOffset 0 = calcOffsets [(staticSize, 1), (1, 1), (1, 1)] !! 2
+selectedOffset tag = 2 + selectedOffset (tag - 1)
+
 instance GStorable Selected where
   gsizeOf _ = 5
   galignment _ = 1
@@ -140,7 +145,7 @@ instance GStorable Selected where
     Selected tag <$> peekByteOff p (off + field)
   gpokeByteOff p off (Selected tag x) = do
     pokeByteOff p off tag
-    pokeByteOff p (off + if tag == 0 then 2 else 4) x
+    pokeByteOff p (off + selectedOffset tag) x
 
 -- A polymorphic dictionary and its concrete specialisation coexist.
 -- The static layout must disappear from the specialised methods.
