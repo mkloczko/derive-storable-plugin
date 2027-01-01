@@ -20,6 +20,8 @@
 * Optimise concrete specialisations and local calls to handwritten methods.
   Report skipped polymorphic methods consistently. Recognise indexing
   loops under debug annotations and in join points.
+* Fold layouts for newtypes deriving `GStorable` and for records containing
+  them. Handle both local methods and imported `INLINE` methods.
 * Require `derive-storable >= 0.3.1.1` for `+sumtypes` and exercise sum
   types with Core Lint in CI. Keep the existing default bounds.
 

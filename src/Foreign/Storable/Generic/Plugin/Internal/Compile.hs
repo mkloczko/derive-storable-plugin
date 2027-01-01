@@ -461,9 +461,13 @@ lookupParts scope e = do
 offsetLookup :: [OffsetScope] -> CoreExpr -> Maybe (Id, CoreExpr)
 offsetLookup scope e = do
     (i, _, ix, rebuild) <- lookupParts scope e
-    let call = rebuild (operand ix)
+    let call = rebuild (indexOperand scope ix)
     guard (closed call && returns intTyCon call)
     return (i, call)
+
+-- A shared index can depend on an already unboxed field count.
+indexOperand :: [OffsetScope] -> CoreExpr -> CoreExpr
+indexOperand scope = operand
   where
     operand (App a b) = App (operand a) (operand b)
     operand (Tick t x) = Tick t (operand x)
@@ -480,8 +484,14 @@ indexInputs scope = collect
     collect (Cast e _) = collect e
     collect (Tick _ e) = collect e
     collect (Lam _ e) = collect e
+    -- Older GHCs can share an index such as count# -# 1# in a let.
     collect (Let (NonRec i rhs) e)
         | isOffsets rhs = indexInputs (IntList i rhs : scope) e
+        | otherwise =
+            let uses = collect e
+                deps | i `elemVarSet` uses, returns intPrimTyCon rhs = exprFreeVars rhs
+                     | otherwise = emptyVarSet
+            in unionVarSets [collect rhs, uses, deps]
     collect (Let b e) = unionVarSets (map collect (e : getExprsBind b))
     collect (Case e _ _ alts) =
         unionVarSets (map collect (e : [rhs | Alt _ _ rhs <- alts]))
@@ -552,10 +562,16 @@ offsetSubstitutionTree initial root = Right <$> go initial root
     -- Preserve sharing if a dynamic index still refers to this list.
     go scope (Let b@(NonRec i rhs) e)
         | isOffsets rhs, closed rhs = Let b <$> go (IntList i rhs : scope) e
-    go scope (Let b e) = Let <$> binding b <*> go scope e
-      where
-        binding (NonRec i rhs) = NonRec i <$> go scope rhs
-        binding (Rec pairs) = Rec <$> traverse (\(i, rhs) -> (,) i <$> go scope rhs) pairs
+        | otherwise = do
+            rhs' <- go scope rhs
+            let val = indexOperand scope rhs'
+                scope' | i `elemVarSet` inputs, returns intPrimTyCon rhs', closed val
+                       = IntPrimVal i val : scope
+                       | otherwise = scope
+            Let (NonRec i rhs') <$> go scope' e
+    go scope (Let (Rec pairs) e) = do
+        pairs' <- traverse (\(i, rhs) -> (,) i <$> go scope rhs) pairs
+        Let (Rec pairs') <$> go scope e
     go scope (Case scrut b t alts)
         | [Alt (DataAlt con) [x] rhs] <- alts
         , con == intDataCon

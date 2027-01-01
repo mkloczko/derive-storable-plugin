@@ -234,9 +234,11 @@ gstorableSubstitution flags type_order_ref guts = do
         untick = stripTicksTopE (const True)
         methodType i = lookup i castMethods <|> getConcreteGStorableType (varType i)
 
-        -- When GHC keeps both a wrapper and its worker, select the wrapper
-        -- only. replaceIds will inline its worker from the remaining binds.
-        candidate i = isGStorableMethodId i && isJust (methodType i)
+        -- GHC can float a worker for the imported type out of a newtype
+        -- cast after ordering. Leave it among the helpers for replaceIds
+        -- to expand when compiling the local wrapper.
+        types = concat type_hierarchy
+        candidate i = isGStorableMethodId i && maybe False (`elemType` types) (methodType i)
         predicate = toIsBind candidate
 
         (gstorable_binds,rest) = partition predicate binds

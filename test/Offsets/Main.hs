@@ -1,4 +1,5 @@
 {-# LANGUAGE CPP, DeriveGeneric, FlexibleInstances #-}
+{-# LANGUAGE DerivingStrategies, GeneralizedNewtypeDeriving #-}
 {-# OPTIONS_GHC -fplugin=Foreign.Storable.Generic.Plugin #-}
 {-# OPTIONS_GHC -fplugin-opt=Foreign.Storable.Generic.Plugin:-crash #-}
 module Main where
@@ -7,6 +8,7 @@ import Control.Exception (ErrorCall, try)
 import Control.Monad (forM_, unless)
 import Data.Functor.Identity (Identity(..))
 import Data.Word
+import External (External(..), ImportedField(..))
 import Foreign.Marshal.Alloc (allocaBytesAligned)
 import Foreign.Marshal.Utils (fillBytes)
 import Foreign.Storable.Generic (GStorable (..), Storable (..))
@@ -19,6 +21,11 @@ import System.IO.Unsafe (unsafePerformIO)
 
 expect :: (Eq a, Show a) => a -> a -> IO ()
 expect want got = unless (want == got) (fail ("expected " ++ show want ++ ", got " ++ show got))
+
+-- GHC can cast an imported method reference instead of a lambda.
+newtype Imported = Imported External
+  deriving stock (Eq, Show)
+  deriving newtype GStorable
 
 -- A custom method can also use calcOffsets. Both expressions below
 -- produce the supplied byte offset, but one list and one index depend
@@ -130,6 +137,14 @@ main = do
     expect (9 :: Word16) =<< peekByteOff p (off + 12)
     expect (0xfedcba98 :: Word32) =<< peekByteOff p (off + 16)
     expect record =<< peekByteOff p off
+
+    let imported = Imported (External (ImportedField 0x1234) 6)
+    expect 8 (gsizeOf imported)
+    expect 4 (galignment imported)
+    gpokeByteOff p off imported
+    expect (0x1234 :: Word32) =<< peekByteOff p off
+    expect (6 :: Word8) =<< peekByteOff p (off + 4)
+    expect imported =<< gpeekByteOff p off
 
     expect 20 (sizeOf value)
     expect 4 (alignment value)

@@ -34,8 +34,11 @@ that defines the instance with the plugin enabled.
 The plugin delays inlining derived and ordinary handwritten methods so
 callers in the same module can use the simplified code. It follows
 dependencies through wrappers such as `Identity` and handles concrete
-`SPECIALIZE instance` dictionaries. Polymorphic methods stay available
-for other types. The default verbosity lists skipped methods.
+`SPECIALIZE instance` dictionaries. It also optimises `deriving newtype
+GStorable` and records containing those newtypes. For a wrapped type
+from another module, the plugin can use its exported `INLINE` methods.
+Polymorphic methods stay available for other types. The default
+verbosity lists skipped methods.
 
 If a size or alignment cannot be evaluated, the original method stays
 in place. A failed offset lookup stays in its own branch and does not
