@@ -45,6 +45,8 @@ dependencies through wrappers such as `Identity` and handles concrete
 `SPECIALIZE instance` dictionaries. It also optimises `deriving newtype
 GStorable` and records containing those newtypes. For a wrapped type
 from another module, the plugin can use its exported `INLINE` methods.
+If GHC exports a newtype's size and alignment as constant functions,
+the plugin can also use those constants through another newtype.
 Polymorphic methods stay available for other types. The default
 verbosity lists skipped methods.
 

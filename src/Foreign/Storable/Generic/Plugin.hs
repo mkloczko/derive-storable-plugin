@@ -208,13 +208,33 @@ mapBindingRhs :: (Id -> CoreExpr -> CoreExpr) -> CoreBind -> CoreBind
 mapBindingRhs f (NonRec i rhs) = NonRec i (f i rhs)
 mapBindingRhs f (Rec pairs) = Rec [(i, f i rhs) | (i, rhs) <- pairs]
 
-importedInline :: Id -> Maybe CoreExpr
-importedInline f
+-- GHC can float a newtype's size and alignment into generated aliases
+-- without the original INLINE pragma. Only unfold those aliases when
+-- the interface gives us a constant, possibly shared between methods.
+importedMethod :: Id -> Maybe CoreExpr
+importedMethod f
     | isGlobalId f
-    , let pragma = idInlinePragma f
-    , isInlinePragma pragma, isAlwaysActive (inlinePragmaActivation pragma)
+    , isAlwaysActive (inlinePragmaActivation (idInlinePragma f))
+    , isInlinePragma (idInlinePragma f)
     , CoreUnfolding{uf_tmpl = template} <- idUnfolding f = Just template
-    | otherwise = Nothing
+    | otherwise = generated f >>= method
+  where
+    method (Tick t e) = Tick t <$> method e
+    method (Cast e co) = (`Cast` co) <$> method e
+    method (Lam x e) = Lam x <$> value e
+    method _ = Nothing
+    value (Tick t e) = Tick t <$> value e
+    value (Var v) = generated v >>= literal
+    value e = literal e
+    literal e
+        | App (Var box) (Lit _) <- stripTicksE (const True) e
+        , box == dataConWorkId intDataCon = Just e
+        | otherwise = Nothing
+    generated v
+        | isGlobalId v, isGStorableInstId v || isSpecGStorableInstId v
+        , isDefaultInlinePragma (idInlinePragma v)
+        , CoreUnfolding{uf_tmpl = rhs} <- idUnfolding v = Just rhs
+        | otherwise = Nothing
 
 -- A newtype can alias an imported method under a cast. The simplifier
 -- can also float the body of a local method into a State# worker. Prepare
@@ -238,7 +258,7 @@ exposeImportedMethods binds = map (mapBindingRhs expose) binds
 
     go (Tick t e) = Tick t (go e)
     go (Cast e co) = Cast (go e) co
-    go (Var f) | Just template <- importedInline f = exposeLayouts (unitVarSet f) template
+    go (Var f) | Just template <- importedMethod f = exposeLayouts (unitVarSet f) template
     go e = exposeLayouts emptyVarSet e
 
 -- An imported record can itself contain a derived record. Older GHCs
@@ -253,7 +273,7 @@ exposeLayouts seen = go
         , isGStorableInstId f || isSpecGStorableInstId f
         , let name = occNameString (getOccName f)
         , "_$cgsizeOf" `isSuffixOf` name || "_$cgalignment" `isSuffixOf` name
-        , Just template <- importedInline f
+        , Just template <- importedMethod f
         = exposeLayouts (extendVarSet seen f) template
     go (App f x) = App (go f) (go x)
     go (Lam i body) = Lam i (go body)

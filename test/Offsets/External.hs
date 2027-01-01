@@ -1,6 +1,6 @@
 {-# LANGUAGE DeriveAnyClass, DeriveGeneric #-}
--- Compile these records without the plugin. Only the newtype instances
--- in Main get a chance to simplify the imported methods.
+-- Compile these records without the plugin. The instances in Main
+-- must simplify the imported methods themselves.
 module External (External(..), ImportedField(..), NestedExternal(..)) where
 
 import Data.Word

@@ -35,6 +35,15 @@ newtype ImportedNested = ImportedNested NestedExternal
   deriving stock (Eq, Show)
   deriving newtype GStorable
 
+-- Layout is also compiled with the plugin. GHC can export the methods
+-- of its newtype as constant functions without an INLINE pragma.
+newtype ImportedInner = ImportedInner NewInner
+  deriving stock (Eq, Show)
+  deriving newtype GStorable
+
+data Chain = Chain ImportedInner Word16 deriving (Eq, Show, Generic)
+instance GStorable Chain
+
 data WithImported = WithImported Word8 Imported Word8 deriving (Eq, Show, Generic)
 instance GStorable WithImported
 
@@ -221,6 +230,11 @@ checkLocal =
     expect (9 :: Word16) =<< peekByteOff p (off + 12)
     expect (0xfedcba98 :: Word32) =<< peekByteOff p (off + 16)
     expect record =<< peekByteOff p off
+
+    fillBytes p 0x5a 32
+    checkRoundTrip p off (16, 4) (Chain (ImportedInner inner) 0x6789)
+    expect (23 :: Word32) =<< peekByteOff p (off + 4)
+    expect (0x6789 :: Word16) =<< peekByteOff p (off + 12)
 
     expect 20 (sizeOf value)
     expect 4 (alignment value)
