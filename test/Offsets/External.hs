@@ -52,3 +52,4 @@ instance Storable a => GStorable (ExternalPair a) where
   {-# SPECIALIZE instance GStorable (ExternalPair ImportedField) #-}
   {-# SPECIALIZE instance GStorable (ExternalPair (Identity ImportedField)) #-}
   {-# SPECIALIZE instance GStorable (ExternalPair ExternalBox) #-}
+  {-# SPECIALIZE instance GStorable (ExternalPair Word16) #-}

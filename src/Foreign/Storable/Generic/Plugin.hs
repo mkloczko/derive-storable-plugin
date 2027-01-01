@@ -35,7 +35,8 @@ import CoreArity (etaExpand)
 
 #if MIN_VERSION_GLASGOW_HASKELL(9,14,0,0)
 import GHC.Core.FVs (mkRuleInfo)
-import GHC.Core.Rules (roughTopNames)
+import GHC.Core.Opt.Monad (initRuleEnv)
+import GHC.Core.Rules (getRules, roughTopNames)
 #endif
 
 import Data.Maybe
@@ -159,34 +160,50 @@ reportSkippedMethods _ guts = unless (null skipped) $
 -- GHC 9.14 can give the SPECIALIZE rule and a caller different names
 -- for identical dictionaries. Expose a simple dictionary application
 -- on the LHS so GHC can compare the evidence when matching the rule.
-exposeEvidence :: ModGuts -> ModGuts
+exposeEvidence :: ModGuts -> CoreM ModGuts
 #if MIN_VERSION_GLASGOW_HASKELL(9,14,0,0)
-exposeEvidence guts = mapTopBinders fixRules guts
+exposeEvidence guts = do
+    rules <- initRuleEnv guts
+    return (exposeInstanceRules (getRules rules) guts)
+
+exposeInstanceRules :: (Id -> [CoreRule]) -> ModGuts -> ModGuts
+exposeInstanceRules importedRules guts = mapTopBinders fixRules guts
   where
-    -- Each NonRec can only depend on preceding bindings. Build the
-    -- application inside out for nested evidence such as Identity (Identity a).
-    evidence = foldl' remember emptyVarEnv (mg_binds guts)
-    remember env (NonRec i rhs)
-        | isDefaultInlinePragma (idInlinePragma i)
-        , (fun@(Var f), args) <- collectArgs rhs
-        , isDFunId f, all exprIsTrivial args
-        = let args' = map (expose env) args
-              body = fromMaybe (mkApps fun args') (specialised env f args')
-          in extendVarEnv env i body
-    remember env _ = env
+    -- Specialising P (P a) can put the evidence for P a in the same
+    -- Rec as the outer instance. Follow only trivial dictionary
+    -- applications, stopping at an actual cycle.
+    evidence = mkVarEnv
+        [(i, (f, args)) | (i, rhs) <- flattenBinds (mg_binds guts)
+                        , isDefaultInlinePragma (idInlinePragma i)
+                        , (Var f, args) <- [collectArgs rhs]
+                        , isDFunId f, all exprIsTrivial args]
+
+    expose seen e@(Var i)
+        | not (i `elemVarSet` seen)
+        , Just (f, args) <- lookupVarEnv evidence i =
+            let seen' = extendVarSet seen i
+                args' = map (expose seen') args
+            in fromMaybe (mkApps (Var f) args') (specialised seen' f args')
+    expose _ e = e
 
     -- The simplifier can specialise the inner dictionary before
     -- considering the outer rule. Match only a complete, identical
     -- application covered by an unconditional instance rule.
     instanceRules = mkVarEnv [(i, idCoreRules i) | i <- bindersOfBinds (mg_binds guts),
                                                     isGStorableInstId i]
-    specialised env f args = do
-        rules <- lookupVarEnv instanceRules f
+    specialised seen f args = do
+        let rules | isGlobalId f, isGStorableInstId f = importedRules f
+                  | otherwise = fromMaybe [] (lookupVarEnv instanceRules f)
         listToMaybe [Var spec | Rule{ru_act = act, ru_bndrs = [], ru_args = lhs,
                                      ru_rhs = Var spec} <- rules
-                              , isAlwaysActive act, isSpecGStorableInstId spec
+                              , isAlwaysActive act
+                              -- Exported names can acquire the enclosing
+                              -- dictionary's prefix during tidying.
+                              , isSpecGStorableInstId spec ||
+                                (isGlobalId spec && isGStorableInstId spec &&
+                                 isJust (getGStorableInstType (varType spec)))
                               , length args == length lhs
-                              , and (zipWith cheapEqExpr args (map (expose env) lhs))]
+                              , and (zipWith cheapEqExpr args (map (expose seen) lhs))]
 
     fixRules i
         | isGStorableInstId i, rules@(_:_) <- idCoreRules i =
@@ -194,13 +211,11 @@ exposeEvidence guts = mapTopBinders fixRules guts
         | otherwise = i
     expand r@Rule{ru_bndrs = [], ru_args = args, ru_rhs = Var spec}
         | isSpecGStorableInstId spec =
-            let args' = map (expose evidence) args
+            let args' = map (expose emptyVarSet) args
             in r{ru_args = args', ru_rough = roughTopNames args'}
     expand r = r
-    expose env e@(Var i) = fromMaybe e (lookupVarEnv env i)
-    expose _ e = e
 #else
-exposeEvidence = id
+exposeEvidence = return
 #endif
 
 -- A SPECIALIZE instance can hold partially applied polymorphic methods
@@ -392,7 +407,7 @@ putPasses flags todos ph0 sp = do
         substitute = substitutionPass flags order deferred
         prepare = CoreDoPluginPass "GStorable - defer inlining" $ \guts -> do
             reportSkippedMethods flags guts
-            exposeSpecialised (exposeEvidence guts) >>= deferInlining deferred
+            exposeEvidence guts >>= exposeSpecialised >>= deferInlining deferred
         special = CoreDoPluginPass "GStorable - defer specialisations" $ \guts ->
             deferInlining deferred guts {mg_binds = exposeImportedMethods (mg_binds guts)}
         -- Inlining a specialised instance can reveal more imported

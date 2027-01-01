@@ -21,6 +21,7 @@ import GHC.Exts (inline)
 import GHC.Generics (Generic)
 import GHC.TypeLits (Nat)
 import Layout
+import Specialised
 import System.Environment (lookupEnv, setEnv)
 import System.IO.Unsafe (unsafePerformIO)
 
@@ -377,6 +378,20 @@ checkLocal =
       expect choice =<< peekByteOff p off
 #endif
 
+checkLayers :: IO ()
+checkLayers =
+  allocaBytesAligned 24 4 $ \p -> forM_ [4, 8] $ \off -> do
+    let inner = Layer (ImportedField 7) (43 :: Word16)
+    checkRoundTrip p off (12, 4) (Layer (ImportedField 31) inner)
+    expect (31 :: Word32) =<< peekByteOff p off
+    expect (7 :: Word32) =<< peekByteOff p (off + 4)
+    expect (43 :: Word16) =<< peekByteOff p (off + 8)
+    let pair = ExternalPair (21 :: Word16) 27
+    checkRoundTrip p off (8, 4) (Layer (ImportedField 9) pair)
+    expect (9 :: Word32) =<< peekByteOff p off
+    expect (21 :: Word16) =<< peekByteOff p (off + 4)
+    expect (27 :: Word8) =<< peekByteOff p (off + 6)
+
 checkImports :: IO ()
 checkImports =
   allocaBytesAligned 32 4 $ \p -> forM_ [4, 8] $ \off -> do
@@ -443,4 +458,5 @@ main = do
   checkWide
   checkProducts
   checkLocal
+  checkLayers
   checkImports
