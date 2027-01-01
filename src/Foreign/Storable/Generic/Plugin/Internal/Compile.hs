@@ -1095,18 +1095,24 @@ compileGroupsWithRoots roots flags groups rest = do
     -- methods by the local Ids actually referenced by their Core.
     (methods, recursive) = partition isNonRecBind (concat groups)
     scope = bindersOfBinds (rest ++ methods ++ recursive)
-    helpers = mkVarEnv (flattenBinds rest)
-    -- An inlined lookup can use a floated index again in its negative
-    -- guard. Do not visit that helper independently through the guard.
-    raw = [(i, stripTicksE (const True) rhs) | (i, rhs) <- flattenBinds (rest ++ methods ++ recursive)]
+    helperBinds = flattenBinds rest
+    helpers = mkVarEnv helperBinds
+    -- Only follow helpers reachable from peek and poke. Unrelated
+    -- callers can share a layout constant without making it an index.
+    accessors = [(i, rhs) | NonRec i rhs <- methods, isOffsetMethod i]
+    reachable = transCloVarSet (dependencies (const True)) $
+        unionVarSets (mkVarSet (filter isOffsetMethod roots) : map (exprFreeVars . snd) accessors)
+    called = [(i, rhs) | (i, rhs) <- helperBinds, i `elemVarSet` reachable]
+    raw = [(i, stripTicksE (const True) rhs) | (i, rhs) <- accessors ++ called]
     selectors = [IndexSelector i rhs | (i, rhs) <- raw, selector [] rhs]
-    floatedIndices = transCloVarSet dependencies $
+    -- An inlined lookup can use a floated index again in its negative
+    -- guard. Follow integer aliases so the guard cannot force it early.
+    floatedIndices = transCloVarSet (dependencies intOperand) $
         unionVarSets [indexInputs selectors rhs | (_, rhs) <- raw]
-    -- A shared index can have several names, for example when HPC
-    -- wraps it in an alias. Only membership matters for this union.
-    dependencies ids = unionVarSets
+    -- Only membership matters for this union.
+    dependencies keep ids = unionVarSets
         [exprFreeVars rhs | i <- nonDetEltsUniqSet ids, isId i
-                          , Just rhs <- [lookupVarEnv helpers i], intOperand rhs]
+                          , Just rhs <- [lookupVarEnv helpers i], keep rhs]
     prepared = [(b, rhs, exprFreeVars e)
                | b <- methods
                , let rhs = replaceIdsBind rest [] b

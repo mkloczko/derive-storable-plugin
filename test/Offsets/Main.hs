@@ -198,17 +198,24 @@ selectedOffset :: Word8 -> Int
 selectedOffset 0 = calcOffsets [(staticSize, 1), (1, 1), (1, 1)] !! 2
 selectedOffset tag = 2 + selectedOffset (tag - 1)
 
+smallOffset :: Int
+smallOffset = calcOffsets [(staticSize + 1, 1), (1, 1)] !! 1
+
+-- This caller uses the same constant to choose between two lookups.
+-- It is outside the call graph of the instance.
+selectedEnd :: [Int] -> Int
+selectedEnd xs = if smallOffset == 2 then xs !! 0 else reverse xs !! 0
+
 instance GStorable Selected where
   gsizeOf _ = 7
   galignment _ = 1
   gpeekByteOff p off = do
     tag <- peekByteOff p off
-    let small = calcOffsets [(staticSize + 1, 1), (1, 1)] !! 1
-        wide  = calcOffsets [(staticSize + 3, 1), (1, 1)] !! 1
+    let wide = calcOffsets [(staticSize + 3, 1), (1, 1)] !! 1
         -- Keep the index inside a list element lazy too.
         ix = calcAlignment [runtimeIndex 2] - fromIntegral tag
         other = reverse (calcOffsets [(2, 1), (2, 1), (2, 1), (1, 1)]) !! ix
-        field = reverse [other, wide, small] !! fromIntegral tag
+        field = reverse [other, wide, smallOffset] !! fromIntegral tag
     Selected tag <$> peekByteOff p (off + field)
   gpokeByteOff _ _ (Selected tag _) | tag > 2 = fail "invalid tag"
   gpokeByteOff p off (Selected tag x) = do
@@ -336,6 +343,7 @@ checkIndices :: IO ()
 checkIndices = do
   expect 0 (paddedStart [])
   expect 4 (paddedStart [3])
+  expect 3 (selectedEnd [3, 5])
   allocaBytesAligned 16 4 $ \p -> do
     forM_ [1..13] $ \off -> do
       fillBytes p 0x5a 16
