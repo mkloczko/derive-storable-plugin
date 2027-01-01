@@ -165,8 +165,24 @@ exposeEvidence guts = mapTopBinders fixRules guts
         | isDefaultInlinePragma (idInlinePragma i)
         , (fun@(Var f), args) <- collectArgs rhs
         , isDFunId f, all exprIsTrivial args
-        = extendVarEnv env i (mkApps fun (map (expose env) args))
+        = let args' = map (expose env) args
+              body = fromMaybe (mkApps fun args') (specialised env f args')
+          in extendVarEnv env i body
     remember env _ = env
+
+    -- The simplifier can specialise the inner dictionary before
+    -- considering the outer rule. Match only a complete, identical
+    -- application covered by an unconditional instance rule.
+    instanceRules = mkVarEnv [(i, idCoreRules i) | i <- bindersOfBinds (mg_binds guts),
+                                                    isGStorableInstId i]
+    specialised env f args = do
+        rules <- lookupVarEnv instanceRules f
+        listToMaybe [Var spec | Rule{ru_act = act, ru_bndrs = [], ru_args = lhs,
+                                     ru_rhs = Var spec} <- rules
+                              , isAlwaysActive act, isSpecGStorableInstId spec
+                              , length args == length lhs
+                              , and (zipWith cheapEqExpr args (map (expose env) lhs))]
+
     fixRules i
         | isGStorableInstId i, rules@(_:_) <- idCoreRules i =
             setIdSpecialisation i (mkRuleInfo (map expand rules))

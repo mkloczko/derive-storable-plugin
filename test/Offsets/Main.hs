@@ -206,6 +206,13 @@ instance Storable a => GStorable (Pair a) where
   {-# SPECIALIZE instance GStorable (Pair Byte) #-}
   {-# SPECIALIZE instance GStorable (Pair (Identity (Identity Byte))) #-}
 
+-- The outer specialisation needs to match even when GHC has
+-- specialised the inner dictionary first.
+data Box a = Box a Byte deriving (Eq, Show, Generic)
+
+instance Storable a => GStorable (Box a) where
+  {-# SPECIALIZE instance GStorable (Box (Pair Byte)) #-}
+
 -- Concrete dictionary arguments can include literals and function types.
 data Packet (v :: Nat) callback = Packet Word8 Byte deriving (Eq, Show, Generic)
 instance GStorable (Packet 1 (Word8 -> IO ()))
@@ -238,6 +245,8 @@ checkSmall = do
     expect pair =<< gpeekByteOff p 2
     checkIdentity p 4 (2, 1) (Pair (Identity (Identity (Byte 17))) 51)
     expect (51 :: Word8) =<< peekByteOff p 5
+    checkRoundTrip p 2 (3, 1) (Box (Pair (Byte 1) 2) (Byte 3))
+    expect ([1, 2, 3] :: [Word8]) =<< mapM (peekByteOff p) [2, 3, 4]
     -- A different type still uses the general instance.
     let other = Pair (0x1234 :: Word16) 90
     expect 4 (gsizeOf other)
