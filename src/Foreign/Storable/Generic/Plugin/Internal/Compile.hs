@@ -54,6 +54,7 @@ import GHC.Plugins (bindersOfBinds, flattenBinds, mkVarEnv, lookupVarEnv, extend
 import GHC.Plugins (collectArgs, exprType, nameModule_maybe, moduleName, moduleNameString,
                      VarSet, isEmptyVarSet, emptyVarSet, unionVarSet, unionVarSets, elemVarSet, mkVarSet, intersectsVarSet)
 import GHC.Plugins (localiseId, setIdNotExported, mkEmptySubst, mkInScopeSet, exprFreeVars, extendVarSetList, substExpr)
+import GHC.Core.Opt.OccurAnal (occurAnalyseExpr)
 import GHC.Core (Bind(..),Expr(..), CoreExpr, CoreBind, CoreProgram, Alt(..), AltCon(..), isId, Unfolding(..))
 import GHC.Types.Literal (Literal(..))
 import GHC.Builtin.PrimOps (PrimOp(IntSubOp))
@@ -97,6 +98,7 @@ import GhcPlugins (bindersOfBinds, flattenBinds, mkVarEnv, lookupVarEnv, extendV
 import GhcPlugins (collectArgs, exprType, nameModule_maybe, moduleName, moduleNameString,
                      VarSet, isEmptyVarSet, emptyVarSet, unionVarSet, unionVarSets, elemVarSet, mkVarSet, intersectsVarSet)
 import GhcPlugins (localiseId, setIdNotExported, mkEmptySubst, mkInScopeSet, exprFreeVars, extendVarSetList, substExpr)
+import OccurAnal (occurAnalyseExpr)
 import CoreSyn (Bind(..),Expr(..), CoreExpr, CoreBind, CoreProgram, Alt, AltCon(..), isId, Unfolding(..))
 import Literal (Literal(..))
 import PrimOp (PrimOp(IntSubOp))
@@ -778,14 +780,17 @@ compileGStorableBind core_bind
     -- Everything else - nope.
     | otherwise = return $ Left $ CompilationNotSupported core_bind
 
--- | Put the expression back into the unfolding core expr.
+-- | GHC expects occurrence-analysed unfolding templates. Folding the
+-- last lookup can leave a dead offsets let referring to a top-level
+-- helper. Drop it before the simplifier removes that helper from scope.
 replaceUnfoldingBind :: CoreBind -> CoreBind
 replaceUnfoldingBind b
     | NonRec id expr <- b
     , isId id
     , id_info <- idInfo id
     , unfolding@CoreUnfolding{} <- unfoldingInfo id_info
-    = NonRec (setIdInfo id $ setUnfoldingInfo id_info unfolding{uf_tmpl = expr} ) expr
+    = let updated = unfolding{uf_tmpl = occurAnalyseExpr expr}
+      in NonRec (setIdInfo id (setUnfoldingInfo id_info updated)) expr
     | otherwise = b
 
 

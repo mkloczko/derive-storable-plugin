@@ -14,7 +14,7 @@ maintainer:          mateusz.p.kloczko@gmail.com
 -- copyright:
 category:            Foreign
 build-type:          Simple
-extra-source-files:  ChangeLog.md README.md
+extra-source-files:  ChangeLog.md README.md test/Legacy/Main.hs
 cabal-version:       >=1.10
 tested-with:         GHC==8.2.2, GHC==8.4.4, GHC==8.6.5, GHC==8.8.4, GHC==8.10.7,
                      GHC==9.0.2, GHC==9.2.8, GHC==9.4.8, GHC==9.6.7, GHC==9.8.4,
