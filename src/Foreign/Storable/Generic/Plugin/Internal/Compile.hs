@@ -31,6 +31,7 @@ module Foreign.Storable.Generic.Plugin.Internal.Compile
     , isIndexer
     , isLayoutCall
     , caseExprIndex
+    , indexInputs
     -- GStorable compilation-substitution
     , compileGStorableBind
     , lintBind
@@ -52,7 +53,8 @@ import GHC.Plugins (tickishCounts)
 #endif
 import GHC.Types.CostCentre (CostCentre(NormalCC, cc_mod, cc_name))
 import GHC.Plugins (fsLit, collectArgsTicks, stripTicksTopE, stripTicksE, stripTicksT, exprOkForSpeculation)
-import GHC.Plugins (bindersOfBinds, flattenBinds, mkVarEnv, lookupVarEnv, extendVarSet)
+import GHC.Plugins (bindersOfBinds, flattenBinds, mkVarEnv, lookupVarEnv, extendVarSet,
+                    transCloVarSet, nonDetEltsUniqSet)
 import GHC.Plugins (collectArgs, exprType, nameModule_maybe, moduleName, moduleNameString,
                      VarSet, isEmptyVarSet, emptyVarSet, unionVarSet, unionVarSets, elemVarSet, mkVarSet, intersectsVarSet)
 import GHC.Plugins (localiseId, setIdNotExported, mkEmptySubst, mkInScopeSet, exprFreeVars, extendVarSetList, substExpr)
@@ -98,7 +100,8 @@ import GHC.Builtin.Types.Prim (addrPrimTyCon, intPrimTy, intPrimTyCon)
 import CostCentre (CostCentre(NormalCC, cc_mod, cc_name))
 import CoreSyn (Tickish(ProfNote, HpcTick))
 import GhcPlugins (fsLit, collectArgsTicks, stripTicksTopE, stripTicksE, stripTicksT, tickishCounts, exprOkForSpeculation)
-import GhcPlugins (bindersOfBinds, flattenBinds, mkVarEnv, lookupVarEnv, extendVarSet)
+import GhcPlugins (bindersOfBinds, flattenBinds, mkVarEnv, lookupVarEnv, extendVarSet,
+                    transCloVarSet, nonDetEltsUniqSet)
 import GhcPlugins (collectArgs, exprType, nameModule_maybe, moduleName, moduleNameString,
                      VarSet, isEmptyVarSet, emptyVarSet, unionVarSet, unionVarSets, elemVarSet, mkVarSet, intersectsVarSet)
 import GhcPlugins (localiseId, setIdNotExported, mkEmptySubst, mkInScopeSet, exprFreeVars, extendVarSetList, substExpr)
@@ -477,15 +480,19 @@ indexer :: CoreExpr -> Maybe Id
 indexer f = case collectArgs (stripTicksE (not . tickishCounts) f) of
     (Var i, args) | isIndexer i, not (any listArgument args) -> Just i
     (Let (Rec [(loop, body)]) (Var result), [])
-        | loop == result
-        , Lam xs (Lam ix (Case (Var arg) _ _ alts)) <- body
-        , xs == arg
-        , [Alt (DataAlt nil) [] onEmpty, Alt (DataAlt cons) [y, ys] step] <- alts
-        , nil == nilDataCon, cons == consDataCon
-        , indexError ix onEmpty
-        , indexStep loop ix y ys step
-        -> Just loop
+        | loop == result, indexLoop indexError loop body -> Just loop
     _ -> Nothing
+
+-- The empty-list error may have floated out of an indexing loop.
+-- Recognise the recursion alone when protecting a dynamic index, but
+-- require the exact error path as well before evaluating a lookup.
+indexLoop :: (Id -> CoreExpr -> Bool) -> Id -> CoreExpr -> Bool
+indexLoop onNil loop (Lam xs (Lam ix (Case (Var arg) _ _ alts)))
+    | xs == arg
+    , [Alt (DataAlt nil) [] onEmpty, Alt (DataAlt cons) [y, ys] step] <- alts
+    , nil == nilDataCon, cons == consDataCon
+    = onNil ix onEmpty && indexStep loop ix y ys step
+indexLoop _ _ _ = False
 
 -- Some versions of base apply a lambda that discards the index.
 -- A traversal with another (!!) in its fallback also mentions tooLarge.
@@ -575,69 +582,101 @@ indexOperand scope = operand
 -- A floated list loop can enclose a case or another lookup. Keep its
 -- binding available to close just the saturated call for evaluation.
 loopScope :: CoreBind -> [OffsetScope] -> [OffsetScope]
-loopScope b@(Rec [(i, rhs)]) scope
-    | Just _ <- indexer (Let b (Var i)) = IndexLoop i rhs : scope
+loopScope (Rec [(i, rhs)]) scope
+    | indexLoop (\_ _ -> True) i (stripTicksE (const True) rhs) = IndexLoop i rhs : scope
 loopScope _ scope = scope
-
--- For the dependency scan we only need to recognise a possible
--- selector. Never evaluate one on this evidence alone. GHC can leave
--- a section, eta-expand it, or inline (!!) as a local list loop.
-selector :: CoreExpr -> Bool
-selector (Let _ e) = selector e
-selector (Cast e _) = selector e
-selector (App f xs) = listArgument xs && isJust (indexer f)
-selector (Lam i body)
-    | isId i, intOperand (Var i) = any (`elemVarSet` uses) (i : unboxed)
-  where
-    uses = indexInputs [] body
-    unboxed = case body of
-        Case (Var v) b _ [Alt (DataAlt box) [x] _]
-            | v == i, box == intDataCon -> [b, x]
-        _ -> []
-selector _ = False
 
 intOperand :: CoreExpr -> Bool
 intOperand (Type _) = False
 intOperand (Coercion _) = False
 intOperand e = returns intTyCon e || returns intPrimTyCon e
 
-opaqueIndex :: [OffsetScope] -> CoreExpr -> Bool
-opaqueIndex scope e
-    | Just IndexSelector{} <- lookupScope scope e = True
-    | App (Var f) xs <- e, isLocalId f, listArgument xs = True
-    | otherwise = selector e
-
+-- | Collect possible inputs to a list index, including local bindings.
 -- GHC 8.2 and 8.4 leave some field counts as boxed Ints. Only consider
 -- unboxings whose results are actually used as indices in offset lookups.
 indexInputs :: [OffsetScope] -> CoreExpr -> VarSet
-indexInputs scope = collect
+indexInputs scope = fst . indexInfo scope
+
+selector :: [OffsetScope] -> CoreExpr -> Bool
+selector scope = snd . indexInfo scope
+
+-- Case-of-case can turn a conditional index into a choice between
+-- lookups with different literal indices. The selected offset may
+-- itself be unboxed before it is added to the pointer.
+choosesIndex :: [OffsetScope] -> [Alt Id] -> Bool
+choosesIndex scope alts@(_:_:_) = all lookupBranch alts
   where
+    lookupBranch (Alt _ _ rhs) = lookupResult rhs
+    lookupResult (Tick _ e) = lookupResult e
+    lookupResult (Cast e _) = lookupResult e
+    lookupResult (Case e _ _ _) = lookupResult e
+    lookupResult e = isJust (lookupParts scope (stripTicksE (const True) e))
+choosesIndex _ _ = False
+
+-- Collect both the index dependencies and whether the expression is a
+-- selector in one traversal. A lambda can be a selector if its argument
+-- is used as an index. Rescanning its body to decide this at every let
+-- or application would visit nested functions exponentially often.
+indexInfo :: [OffsetScope] -> CoreExpr -> (VarSet, Bool)
+indexInfo scope = collect
+  where
+    inputs = fst . collect
     -- Visit the same list argument as the rewriter. A nested index can
     -- have an argument unboxed outside its own lookup.
     collect e
         | Just (_, list, ix, _) <- lookupParts scope e
-        = if isOffsets list then exprFreeVars ix else exprFreeVars ix `unionVarSet` collect list
-    collect (App a b)
-        | intOperand b, opaqueIndex scope a =
-            exprFreeVars b `unionVarSet` collect a
-    collect (App a b) = collect a `unionVarSet` collect b
+        = let uses = exprFreeVars ix
+          in (if isOffsets list then uses else uses `unionVarSet` inputs list, False)
+    collect e@(Var i) = (emptyVarSet, isIndexer i || local)
+      where
+        local = case lookupScope scope e of
+            Just IndexSelector{} -> True
+            Just IndexLoop{} -> True
+            _ -> False
+    collect (App a b) = (fun `unionVarSet` arg, section)
+      where
+        (fun, selects) = collect a
+        (deps, argumentSelects) = collect b
+        arg | intOperand b && selects = exprFreeVars b
+            | otherwise = deps
+        -- A higher-order helper can receive a selector first and
+        -- supply its index in the next argument.
+        section = case b of
+            Type{} -> selects
+            Coercion{} -> selects
+            _ | listArgument b -> selects || isJust (indexer a)
+              | otherwise -> argumentSelects || (selects && isJust (indexer a))
     collect (Cast e _) = collect e
     collect (Tick _ e) = collect e
-    collect (Lam _ e) = collect e
+    collect (Lam i body) = (uses, section)
+      where
+        (uses, result) = collect body
+        section | not (isId i) || listArgument (Var i) = result
+                | otherwise = intOperand (Var i) && i `elemVarSet` uses
     -- Older GHCs can share an index such as count# -# 1# in a let.
     collect (Let (NonRec i rhs) e)
-        | isOffsets rhs = indexInputs (IntList i rhs : scope) e
-        | selector rhs = collect rhs `unionVarSet` indexInputs (IndexSelector i rhs : scope) e
-        | otherwise =
-            let uses = collect e
-                deps | i `elemVarSet` uses, returns intPrimTyCon rhs = exprFreeVars rhs
-                     | otherwise = emptyVarSet
-            in unionVarSets [collect rhs, uses, deps]
-    collect (Let b e) =
-        unionVarSets (indexInputs (loopScope b scope) e : map collect (getExprsBind b))
-    collect (Case e _ _ alts) =
-        unionVarSets (map collect (e : [rhs | Alt _ _ rhs <- alts]))
-    collect _ = emptyVarSet
+        | isOffsets rhs = indexInfo (IntList i rhs : scope) e
+        | otherwise = (unionVarSets [deps, uses, shared], result)
+      where
+        (deps, section) = collect rhs
+        (uses, result) | section = indexInfo (IndexSelector i rhs : scope) e
+                       | otherwise = collect e
+        shared | i `elemVarSet` uses, intOperand rhs = exprFreeVars rhs
+               | otherwise = emptyVarSet
+    collect (Let b e) = (unionVarSets (uses : map inputs (getExprsBind b)), result)
+      where (uses, result) = indexInfo (loopScope b scope) e
+    -- GHC can float out the negative guard of a shared index and
+    -- unbox it again at the actual lookup. Follow the dependency
+    -- through the case so the guard cannot force it on its own.
+    collect (Case e b _ alts) = (unionVarSets (inputs e : condition : map branch alts), False)
+      where
+        condition | choosesIndex scope alts = exprFreeVars e
+                  | otherwise = emptyVarSet
+        branch (Alt _ xs rhs)
+            | any (`elemVarSet` uses) (b : xs) = uses `unionVarSet` exprFreeVars e
+            | otherwise = uses
+          where uses = inputs rhs
+    collect _ = (emptyVarSet, False)
 
 -- A handwritten method can also use calcAlignment to select a field.
 -- Restrict payload folds to lists from the instance layouts. Matching
@@ -806,7 +845,7 @@ rewriteOffsets known expand visitHelper changed initial root = go initial root
     go scope e@(App a b)
         -- Counting ticks can hide a partially applied (!!).
         -- Keep the argument opaque even when we cannot fold the call.
-        | intOperand b, opaqueIndex scope (stripTicksE (const True) (expand a)) = visitList scope e
+        | intOperand b, selector scope (stripTicksE (const True) (expand a)) = visitList scope e
         | Just (i, call, result) <- payloadLayout known (expand e) = foldInt e i call result
         | otherwise = App <$> go scope a <*> go scope b
     go scope (Cast e c) = (\x -> Cast x c) <$> go scope e
@@ -819,8 +858,8 @@ rewriteOffsets known expand visitHelper changed initial root = go initial root
         | otherwise = do
             rhs' <- if isInput i then pure rhs else go scope rhs
             let val = indexOperand scope (expand rhs')
-                scope' | selector (stripTicksE (const True) rhs') = IndexSelector i rhs' : scope
-                       | isInput i, returns intPrimTyCon rhs', closed val
+                scope' | selector scope (stripTicksE (const True) rhs') = IndexSelector i rhs' : scope
+                       | isInput i, intOperand rhs', closed val
                        = IntPrimVal i val : scope
                        | otherwise = scope
             Let (NonRec i rhs') <$> go scope' e
@@ -829,15 +868,20 @@ rewriteOffsets known expand visitHelper changed initial root = go initial root
         Let (Rec pairs') <$> go (loopScope b scope) e
     go scope (Case scrut b t alts)
         -- The count may already have been evaluated outside the lookup.
-        -- Retain the cost centre and use the literal only for evaluation.
+        -- Inlining a profiled method can stack its own ticks on
+        -- noFields. Retain the whole scrutinee and use the literal
+        -- only to evaluate the lookup.
         | [Alt DEFAULT [] body] <- alts, isInput b
-        , Just n@(Lit _) <- fieldCount scrut, returns intPrimTyCon n, not covered
+        , n@(Lit _) <- stripTicksTopE (const True) scrut
+        , returns intPrimTyCon n, hasCount scrut, not covered
         = do
             body' <- go (IntPrimVal b n : scope) body
             pure (Case scrut b t [Alt DEFAULT [] body'])
         | [Alt (DataAlt con) [x] rhs] <- alts
         , con == intDataCon
-        , let arg = expand scrut
+        -- An imported INLINE worker can bind a shared, boxed field
+        -- count locally. Substitute it in the evaluator copy only.
+        , let arg = indexOperand scope (expand scrut)
         , (isInput x && safeIndexInput arg) || inlinedArity arg
         , closed arg
         -- A newly exposed field count could erase coverage on the
@@ -858,7 +902,7 @@ rewriteOffsets known expand visitHelper changed initial root = go initial root
         -- GHC reuses uniques in disjoint alternatives and subexpressions.
         -- An index in one can share the unique of a lookup result in
         -- another. Confirm that there is an index use in this continuation.
-        keep = any usesInput alts
+        keep = any usesInput alts || choosesIndex scope alts
         usesInput (Alt _ xs rhs) = any (\i -> isInput i && i `elemVarSet` uses) (b : xs)
           where uses = indexInputs scope (stripTicksE (const True) (expand rhs))
         descend = (\s -> Case s b t) <$> (if keep then pure scrut else go scope scrut)
@@ -1055,8 +1099,14 @@ compileGroupsWithRoots roots flags groups rest = do
     -- An inlined lookup can use a floated index again in its negative
     -- guard. Do not visit that helper independently through the guard.
     raw = [(i, stripTicksE (const True) rhs) | (i, rhs) <- flattenBinds (rest ++ methods ++ recursive)]
-    selectors = [IndexSelector i rhs | (i, rhs) <- raw, selector rhs]
-    floatedIndices = unionVarSets [indexInputs selectors rhs | (_, rhs) <- raw]
+    selectors = [IndexSelector i rhs | (i, rhs) <- raw, selector [] rhs]
+    floatedIndices = transCloVarSet dependencies $
+        unionVarSets [indexInputs selectors rhs | (_, rhs) <- raw]
+    -- A shared index can have several names, for example when HPC
+    -- wraps it in an alias. Only membership matters for this union.
+    dependencies ids = unionVarSets
+        [exprFreeVars rhs | i <- nonDetEltsUniqSet ids, isId i
+                          , Just rhs <- [lookupVarEnv helpers i], intOperand rhs]
     prepared = [(b, rhs, exprFreeVars e)
                | b <- methods
                , let rhs = replaceIdsBind rest [] b

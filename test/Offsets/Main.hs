@@ -139,6 +139,15 @@ validDelta = ([calcOffsets [(staticSize, 1), (1, 1)] !! 1] !!)
 chooseDelta :: Int -> Int
 chooseDelta = (calcOffsets [(1, 1), (1, 1)] !!)
 
+-- The indexing function and its argument may each be shared.
+{-# NOINLINE selectFrom #-}
+selectFrom :: [Int] -> Int -> Int
+selectFrom xs = inline (!!) xs
+
+{-# NOINLINE combineOffsets #-}
+combineOffsets :: (Int -> Int) -> Int -> Int
+combineOffsets get i = get i + 2 * get (1 - i)
+
 -- A failed lookup and opaque indices must stay in their own branches
 -- without preventing the last, static lookup from folding.
 newtype Guarded = Guarded Word8 deriving (Eq, Show)
@@ -164,7 +173,17 @@ instance GStorable Guarded where
               | off == 9 = let get = (offsets !!)
                                ix = calcOffsets [(runtimeIndex 1, 1), (3, 1)] !! 1
                            in get ix + 2 * get (1 - ix)
-              | otherwise = validDelta (off - 10)
+              -- The comparison and lookup can unbox a shared index
+              -- in separate bindings.
+              | off == 10 = let ix = calcOffsets [(runtimeIndex 1, 1), (4, 1)] !! 1
+                            in if ix < 0 then 0 else inline (!!) dynamic ix
+              | off == 11 = combineOffsets (selectFrom dynamic)
+                  (calcOffsets [(runtimeIndex 1, 1), (5, 1)] !! 1)
+              -- Case-of-case can move the lookup into both branches.
+              | off == 12 = let ix = calcOffsets [(runtimeIndex 1, 1), (6, 1)] !! 1
+                            in dynamic !! (if ix == 0 then 0 else 1)
+              | otherwise = validDelta (off - 13)
+        dynamic = calcOffsets [(1, 1), (off, 1)]
         -- The byte offset follows the index and the pointer.
         readers = [\_ _ -> return (Guarded 0), \q i -> Guarded <$> peekByteOff q i]
         tag = calcAlignment [runtimeIndex 2] - 1
@@ -315,8 +334,10 @@ checkPairs =
 
 checkIndices :: IO ()
 checkIndices = do
+  expect 0 (paddedStart [])
+  expect 4 (paddedStart [3])
   allocaBytesAligned 16 4 $ \p -> do
-    forM_ [1..10] $ \off -> do
+    forM_ [1..13] $ \off -> do
       fillBytes p 0x5a 16
       let value = Guarded (fromIntegral off)
       gpokeByteOff p off value

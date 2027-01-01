@@ -45,11 +45,23 @@ instance GStorable Padded where
   gsizeOf _ = 2
   galignment _ = 1
   gpeekByteOff p off =
-    Padded <$> peekByteOff p (off + calcOffsets [(staticLayout 1, 1), (1, 1)] !! 1)
+    Padded <$> peekByteOff p (off + paddedOffset)
   -- This method also depends on the size method of its own instance.
   gpokeByteOff p off (Padded x) =
     let padding = gsizeOf (Padded 0) - 1
     in pokeByteOff p (off + calcOffsets [(staticLayout padding, 1), (1, 1)] !! 1) x
+
+-- Sharing a layout constant with an ordinary function that takes a
+-- list and an Int must not turn it into a dynamic list index.
+paddedOffset :: Int
+paddedOffset = calcOffsets [(staticLayout 1, 1), (1, 1)] !! 1
+
+addFirst :: [Int] -> Int -> Int
+addFirst [] _ = 0
+addFirst (x:_) n = x + n
+
+paddedStart :: [Int] -> Int
+paddedStart xs = addFirst xs paddedOffset
 
 -- This method has the same occurrence name as a GStorable method.
 -- Its result depends on the value and must remain a runtime call.
