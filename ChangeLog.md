@@ -17,6 +17,9 @@
 * Preserve whole methods on evaluation failure. Leave failed lookups
   and opaque indices in their original branches. Order substitutions by
   Core dependencies, including wrapped fields and calls within one instance.
+* Keep shared definitions in scope when optimising reads and writes.
+  Fold offsets in floated helpers without copying unrelated state into
+  the generated methods.
 * Optimise concrete specialisations and local calls to handwritten methods.
   Report skipped polymorphic methods consistently. Recognise indexing
   loops under debug annotations and in join points.

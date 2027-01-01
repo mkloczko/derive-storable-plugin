@@ -8,6 +8,7 @@ module Main where
 import Control.Exception (ErrorCall, try)
 import Control.Monad (forM_, unless)
 import Data.Functor.Identity (Identity(..))
+import Data.IORef
 import Data.Word
 import External (External(..), ImportedField(..), NestedExternal(..))
 import Foreign.Marshal.Alloc (allocaBytesAligned)
@@ -133,6 +134,27 @@ instance Storable Byte where
   peekByteOff p off = Byte <$> peekByteOff p off
   pokeByteOff p off (Byte x) = pokeByteOff p off x
 
+-- Evaluating a layout can require a local definition. Copying arbitrary
+-- dependencies into the installed reads and writes can duplicate a CAF.
+{-# NOINLINE accesses #-}
+accesses :: IORef Int
+accesses = unsafePerformIO (newIORef 0)
+
+newtype Counted = Counted Word8 deriving (Eq, Show)
+
+instance Storable Counted where
+  sizeOf _ = 1
+  alignment _ = 1
+  peekByteOff p off = do
+    modifyIORef' accesses (+1)
+    Counted <$> peekByteOff p off
+  pokeByteOff p off (Counted x) = do
+    modifyIORef' accesses (+1)
+    pokeByteOff p off x
+
+data Tracked = Tracked Byte Counted deriving (Eq, Show, Generic)
+instance GStorable Tracked
+
 data Pair a = Pair a Word8 deriving (Eq, Show, Generic)
 
 instance Storable a => GStorable (Pair a) where
@@ -152,6 +174,12 @@ checkIdentity = checkRoundTrip :: Ptr IdentityPair -> Int -> (Int, Int) -> Ident
 checkSmall :: IO ()
 checkSmall = do
   allocaBytesAligned 8 4 $ \p -> do
+    let tracked = Tracked (Byte 70) (Counted 51)
+    gpokeByteOff p 2 tracked
+    expect (51 :: Word8) =<< peekByteOff p 3
+    expect 1 =<< readIORef accesses
+    expect tracked =<< gpeekByteOff p 2
+    expect 2 =<< readIORef accesses
     let pair = Pair (Byte 1) 2
     expect 2 (gsizeOf pair)
     expect 1 (galignment pair)

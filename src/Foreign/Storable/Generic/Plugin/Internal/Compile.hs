@@ -48,6 +48,7 @@ import GHC.Types.Tickish (tickishCounts)
 import GHC.Plugins (tickishCounts)
 #endif
 import GHC.Plugins (collectArgsTicks, stripTicksTopE, stripTicksE, exprOkForSpeculation)
+import GHC.Plugins (bindersOfBinds, mkVarEnv, lookupVarEnv, extendVarSet)
 import GHC.Plugins (collectArgs, exprType, nameModule_maybe, moduleName, moduleNameString,
                      VarSet, isEmptyVarSet, emptyVarSet, unionVarSet, unionVarSets, elemVarSet, mkVarSet, intersectsVarSet)
 import GHC.Plugins (localiseId, setIdNotExported, mkEmptySubst, mkInScopeSet, exprFreeVars, extendVarSetList, substExpr)
@@ -90,6 +91,7 @@ import GHC.Builtin.Names  (buildIdKey, augmentIdKey)
 import GHC.Builtin.Types.Prim (intPrimTy, intPrimTyCon)
 #elif MIN_VERSION_GLASGOW_HASKELL(8,2,1,0)
 import GhcPlugins (collectArgsTicks, stripTicksTopE, stripTicksE, tickishCounts, exprOkForSpeculation)
+import GhcPlugins (bindersOfBinds, mkVarEnv, lookupVarEnv, extendVarSet)
 import GhcPlugins (collectArgs, exprType, nameModule_maybe, moduleName, moduleNameString,
                      VarSet, isEmptyVarSet, emptyVarSet, unionVarSet, unionVarSets, elemVarSet, mkVarSet, intersectsVarSet)
 import GhcPlugins (localiseId, setIdNotExported, mkEmptySubst, mkInScopeSet, exprFreeVars, extendVarSetList, substExpr)
@@ -188,6 +190,7 @@ import Unsafe.Coerce
 import Data.List
 import Data.Maybe
 import Data.Either
+import Data.IORef
 import Debug.Trace
 import Control.Monad.IO.Class
 import Control.Monad
@@ -601,32 +604,42 @@ boxedInt = App (Var (dataConWorkId intDataCon)) . intLiteral
 
 -- | Substitute the offsets in a tree.
 offsetSubstitutionTree :: [OffsetScope] -> CoreExpr -> CoreM (Either Error CoreExpr)
-offsetSubstitutionTree initial root = Right <$> go initial root
+offsetSubstitutionTree initial root = Right <$> rewriteOffsets id (const (return ())) (return ()) initial root
+
+-- Only the interpreter needs a closed expression. Install edits in the
+-- original tree, keeping references to shared top-level definitions.
+-- Visit floated helpers in their own bindings, even when GHC has floated
+-- an entire lookup or the worker of a method out of the method body.
+rewriteOffsets :: (CoreExpr -> CoreExpr) -> (Id -> CoreM ()) -> CoreM ()
+               -> [OffsetScope] -> CoreExpr -> CoreM CoreExpr
+rewriteOffsets expand visitHelper changed initial root = go initial root
   where
     -- Only the dependency scan looks through counting ticks. In an HPC
     -- build a tick on a shared offsets list can hide the outer lookup.
     -- Keep its index lazy even when we cannot fold that lookup.
-    inputs = indexInputs initial (stripTicksE (const True) root)
+    inputs = indexInputs initial (stripTicksE (const True) (expand root))
 
     go :: [OffsetScope] -> CoreExpr -> CoreM CoreExpr
-    go _ e@(Var _) = pure (fromMaybe e (inScopeAll initial e))
+    go _ e@(Var i) = do
+        when (isLocalId i) (visitHelper i)
+        pure (fromMaybe e (inScopeAll initial e))
     go scope e
-        | Just parts <- lookupParts scope e =
+        | Just parts <- lookupParts scope (expand e) =
             case offsetLookup scope parts of
                 Just (i, call) -> foldInt e i call boxedInt
                 Nothing -> pure e
     go scope e@(App a b)
-        | Just (i, call, result) <- payloadLayout e = foldInt e i call result
+        | Just (i, call, result) <- payloadLayout (expand e) = foldInt e i call result
         | otherwise = App <$> go scope a <*> go scope b
     go scope (Cast e c) = (\x -> Cast x c) <$> go scope e
     go scope (Tick t e) = Tick t <$> go scope e
     go scope (Lam b e) = Lam b <$> go scope e
     -- Preserve sharing if a dynamic index still refers to this list.
     go scope (Let b@(NonRec i rhs) e)
-        | isOffsets rhs, closed rhs = Let b <$> go (IntList i rhs : scope) e
+        | let list = expand rhs, isOffsets list, closed list = Let b <$> go (IntList i list : scope) e
         | otherwise = do
             rhs' <- if isInput i then pure rhs else go scope rhs
-            let val = indexOperand scope rhs'
+            let val = indexOperand scope (expand rhs')
                 scope' | isInput i, returns intPrimTyCon rhs', closed val
                        = IntPrimVal i val : scope
                        | otherwise = scope
@@ -637,12 +650,14 @@ offsetSubstitutionTree initial root = Right <$> go initial root
     go scope (Case scrut b t alts)
         | [Alt (DataAlt con) [x] rhs] <- alts
         , con == intDataCon
-        , (isInput x && safeIndexInput scrut) || inlinedArity scrut
-        , closed scrut = do
-            value <- exprToIntVal x scrut
+        , let arg = expand scrut
+        , (isInput x && safeIndexInput arg) || inlinedArity arg
+        , closed arg = do
+            value <- exprToIntVal x arg
             case value of
                 Left _ -> descend
                 Right val -> do
+                    changed
                     let boxed = App (Var (dataConWorkId intDataCon)) (getScopeExpr val)
                         rebuild body = Case boxed b t [Alt (DataAlt con) [x] body]
                     rebuild <$> go (val : scope) rhs
@@ -662,12 +677,17 @@ offsetSubstitutionTree initial root = Right <$> go initial root
     -- projection must stay lazy, without losing other successful folds.
     foldInt original i call result = do
         value <- tryCompileExpr i call
-        return (either (const original) result value)
+        case value of
+            Left _ -> pure original
+            Right n -> changed >> pure (result n)
 
 -----------------
 -- compilation --
 -----------------
 
+isOffsetMethod :: Id -> Bool
+isOffsetMethod i = isPeekId i || isSpecPeekId i || isChoicePeekId i ||
+                   isPokeId i || isSpecPokeId i || isChoicePokeId i
 
 -- | Compile the expression in Core Bind and replace it.
 compileGStorableBind :: CoreBind -> CoreM (Either Error CoreBind)
@@ -680,13 +700,7 @@ compileGStorableBind core_bind
     | (NonRec id expr) <- core_bind
     , isAlignmentId id || isSpecAlignmentId id || isChoiceAlignmentId id
     = intSubstitution core_bind
-    -- Substitute offsets in peeks.
-    | (NonRec id expr) <- core_bind
-    , isPeekId id      || isSpecPeekId id || isChoicePeekId id
-    = offsetSubstitution core_bind
-    -- Substitute offsets in pokes.
-    | (NonRec id expr) <- core_bind
-    , isPokeId id      || isSpecPokeId id || isChoicePokeId id
+    | NonRec i _ <- core_bind, isOffsetMethod i
     = offsetSubstitution core_bind
     -- Everything else - nope.
     | otherwise = return $ Left $ CompilationNotSupported core_bind
@@ -706,13 +720,16 @@ replaceUnfoldingBind b
 lintBind :: CoreBind -- ^ Core binding to use when returning CompilationError
          -> CoreBind -- ^ Core binding to check
          -> CoreM (Either Error CoreBind) -- ^ Success or failure
-lintBind b_old b@(NonRec id expr) = do
+lintBind = lintInScope []
+
+lintInScope :: [Var] -> CoreBind -> CoreBind -> CoreM (Either Error CoreBind)
+lintInScope scope b_old b@(NonRec id expr) = do
     dyn_flags <- getDynFlags
 #if MIN_VERSION_GLASGOW_HASKELL(9,6,0,0)
-    let lintConfig = initLintConfig dyn_flags []
+    let lintConfig = initLintConfig dyn_flags scope
     case lintExpr lintConfig expr of
 #else
-    case lintExpr dyn_flags [] expr of
+    case lintExpr dyn_flags scope expr of
 #endif
         Just sdoc -> do
 #if MIN_VERSION_GLASGOW_HASKELL(9,2,0,0)
@@ -723,13 +740,13 @@ lintBind b_old b@(NonRec id expr) = do
             return $ Left $ CompilationError b_old err
         Nothing ->
             return $ Right b
-lintBind b_old b@(Rec bs) = do
+lintInScope scope b_old b@(Rec bs) = do
     dyn_flags <- getDynFlags
 #if MIN_VERSION_GLASGOW_HASKELL(9,6,0,0)
-    let lintConfig = initLintConfig dyn_flags []
+    let lintConfig = initLintConfig dyn_flags scope
     let errs = mapMaybe (\(_,expr) -> lintExpr lintConfig expr) bs
 #else
-    let errs = mapMaybe (\(_,expr) -> lintExpr dyn_flags [] expr) bs
+    let errs = mapMaybe (\(_,expr) -> lintExpr dyn_flags scope expr) bs
 #endif
 #if MIN_VERSION_GLASGOW_HASKELL(9,2,0,0)
     let convert = foldMap bagToList
@@ -811,19 +828,25 @@ compileGroups :: Flags            -- ^ Error handling.
               -> CoreM [CoreBind] -- ^ The compiled (or not) bindings.
 compileGroups flags groups rest = do
     compileGroups_error flags 0 (map CompilationNotSupported recursive)
-    go 0 [] recursive prepared
+    edits <- liftIO $ newIORef (emptyVarSet, [])
+    compiled <- go edits 0 [] recursive prepared
+    (_, results) <- liftIO $ readIORef edits
+    compileGroups_error flags 0 (lefts results)
+    return (compiled ++ rights results)
   where
     -- Field types alone miss dependencies through Storable wrappers and
     -- between methods of one instance. Expand helpers once, then order
     -- methods by the local Ids actually referenced by their Core.
     (methods, recursive) = partition isNonRecBind (concat groups)
+    scope = bindersOfBinds (rest ++ methods ++ recursive)
+    helpers = mkVarEnv [(i, e) | NonRec i e <- rest]
     prepared = [(b, rhs, exprFreeVars e)
                | b <- methods
                , let rhs = replaceIdsBind rest [] b
                , NonRec _ e <- [rhs]]
 
-    go _ done failed [] = return (done ++ failed)
-    go depth done failed pending = do
+    go _ _ done failed [] = return (done ++ failed)
+    go edits depth done failed pending = do
         let remaining = mkVarSet [i | (NonRec i _, _, _) <- pending]
             (blocked, ready) = partition (\(_, _, deps) -> deps `intersectsVarSet` remaining) pending
         if null ready
@@ -832,14 +855,34 @@ compileGroups flags groups rest = do
                 compileGroups_error flags depth [OrderingFailedBinds depth originals]
                 return (done ++ failed ++ originals)
             else do
-                results <- mapM (compile done) ready
+                results <- mapM (compile edits done) ready
                 compileGroups_error flags depth (lefts results)
                 let skipped = [b | ((b, _, _), Left _) <- zip ready results]
-                go (depth+1) (rights results ++ done) (skipped ++ failed) blocked
+                go edits (depth+1) (rights results ++ done) (skipped ++ failed) blocked
+
+    -- A helper may be used by several methods and by ordinary code.
+    -- Keep it shared and only replace its unfolding if a fold succeeded.
+    visit edits done i
+        | Just rhs <- lookupVarEnv helpers i = do
+            (seen, _) <- liftIO $ readIORef edits
+            unless (i `elemVarSet` seen) $ do
+                liftIO $ modifyIORef' edits (\(s, bs) -> (extendVarSet s i, bs))
+                changed <- liftIO $ newIORef False
+                rhs' <- rewriteOffsets (replaceIds done rest) (visit edits done)
+                           (liftIO $ writeIORef changed True) [] rhs
+                update <- liftIO $ readIORef changed
+                when update $ do
+                    result <- lintInScope scope (NonRec i rhs) (replaceUnfoldingBind (NonRec i rhs'))
+                    liftIO $ modifyIORef' edits (\(s, bs) -> (s, result : bs))
+        | otherwise = return ()
 
     -- Diagnostics may refer to a subexpression. Always retain the entire
     -- original binding as the fallback, including its unfolding.
-    compile done (original, expanded, deps) = do
+    compile edits done (original@(NonRec i rhs), _, _)
+        | isOffsetMethod i = do
+            rhs' <- rewriteOffsets (replaceIds done rest) (visit edits done) (return ()) [] rhs
+            lintInScope scope original (replaceUnfoldingBind (NonRec i rhs'))
+    compile _ done (original, expanded, deps) = do
         let b | isEmptyVarSet deps = expanded
               | otherwise = replaceIdsBind done [] expanded
         case b of
