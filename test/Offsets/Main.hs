@@ -137,10 +137,17 @@ data Pair a = Pair a Word8 deriving (Eq, Show, Generic)
 
 instance Storable a => GStorable (Pair a) where
   {-# SPECIALIZE instance GStorable (Pair Byte) #-}
+  {-# SPECIALIZE instance GStorable (Pair (Identity Byte)) #-}
 
 -- Concrete dictionary arguments can include literals and function types.
 data Packet (v :: Nat) callback = Packet Word8 Byte deriving (Eq, Show, Generic)
 instance GStorable (Packet 1 (Word8 -> IO ()))
+
+type IdentityPair = Pair (Identity Byte)
+
+-- A type annotation on the right makes GHC 9.14 construct a local
+-- dictionary with a different name from the one in the SPECIALIZE rule.
+checkIdentity = checkRoundTrip :: Ptr IdentityPair -> Int -> (Int, Int) -> IdentityPair -> IO ()
 
 checkSmall :: IO ()
 checkSmall = do
@@ -151,6 +158,8 @@ checkSmall = do
     gpokeByteOff p 2 pair
     expect (2 :: Word8) =<< peekByteOff p 3
     expect pair =<< gpeekByteOff p 2
+    checkIdentity p 4 (2, 1) (Pair (Identity (Byte 17)) 51)
+    expect (51 :: Word8) =<< peekByteOff p 5
     -- A different type still uses the general instance.
     let other = Pair (0x1234 :: Word16) 90
     expect 4 (gsizeOf other)

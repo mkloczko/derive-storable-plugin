@@ -33,6 +33,11 @@ import GhcPlugins
 import CoreArity (etaExpand)
 #endif
 
+#if MIN_VERSION_GLASGOW_HASKELL(9,14,0,0)
+import GHC.Core.FVs (mkRuleInfo)
+import GHC.Core.Rules (roughTopNames)
+#endif
+
 import Data.Maybe
 #if !MIN_VERSION_GLASGOW_HASKELL(8,6,0,0)
 import Data.Int (Int32)
@@ -131,6 +136,32 @@ reportSkippedMethods _ guts = unless (null skipped) $
   where
     skipped = [i | i <- bindersOfBinds (mg_binds guts), isGStorableMethodId i
                  , isNothing (getConcreteGStorableType (varType i))]
+
+-- GHC 9.14 can give the SPECIALIZE rule and a caller different names
+-- for identical dictionaries. Expose a simple dictionary application
+-- on the LHS so GHC can compare the evidence when matching the rule.
+exposeEvidence :: ModGuts -> ModGuts
+#if MIN_VERSION_GLASGOW_HASKELL(9,14,0,0)
+exposeEvidence guts = mapTopBinders fixRules guts
+  where
+    evidence = mkVarEnv [(i, rhs) | NonRec i rhs <- mg_binds guts
+                                   , isDefaultInlinePragma (idInlinePragma i)
+                                   , (Var f, args) <- [collectArgs rhs]
+                                   , isDFunId f, all exprIsTrivial args]
+    fixRules i
+        | isGStorableInstId i, rules@(_:_) <- idCoreRules i =
+            setIdSpecialisation i (mkRuleInfo (map expand rules))
+        | otherwise = i
+    expand r@Rule{ru_bndrs = [], ru_args = args, ru_rhs = Var spec}
+        | isSpecGStorableInstId spec =
+            let args' = map expose args
+            in r{ru_args = args', ru_rough = roughTopNames args'}
+    expand r = r
+    expose e@(Var i) = fromMaybe e (lookupVarEnv evidence i)
+    expose e = e
+#else
+exposeEvidence = id
+#endif
 
 -- A SPECIALIZE instance can hold partially applied polymorphic methods
 -- in its dictionary. The first simplifier can inline these into callers
@@ -308,7 +339,7 @@ putPasses flags todos ph0 sp = do
         substitute = substitutionPass flags order deferred
         prepare = CoreDoPluginPass "GStorable - defer inlining" $ \guts -> do
             reportSkippedMethods flags guts
-            exposeSpecialised guts >>= deferInlining deferred
+            exposeSpecialised (exposeEvidence guts) >>= deferInlining deferred
         special = CoreDoPluginPass "GStorable - defer specialisations" $ \guts ->
             deferInlining deferred guts {mg_binds = exposeImportedMethods (mg_binds guts)}
         new_todos = prepare : concat [before_spec, [special, ordering], before_ph0, [substitute], after_ph0]
