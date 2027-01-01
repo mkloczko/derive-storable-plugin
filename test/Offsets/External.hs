@@ -1,8 +1,11 @@
-{-# LANGUAGE DeriveAnyClass, DeriveGeneric #-}
+{-# LANGUAGE DeriveAnyClass, DeriveGeneric, FlexibleInstances #-}
 {-# LANGUAGE DerivingStrategies, GeneralizedNewtypeDeriving #-}
 -- Compile these records without the plugin. The instances in Main
 -- must simplify the imported methods themselves.
-module External (External(..), ExternalBox(..), ImportedField(..), NestedExternal(..)) where
+module External
+    ( External(..), ExternalBox(..), ImportedField(..), NestedExternal(..)
+    , Request(..), Envelope(..), ExternalPair(..)
+    ) where
 
 import Data.Word
 import Foreign.Storable.Generic
@@ -19,6 +22,7 @@ instance Storable ImportedField where
   sizeOf _ = unsafePerformIO $ do
     running <- lookupEnv "DERIVE_STORABLE_PLUGIN_STATIC_SIZE"
     if running == Just "1" then fail "imported field layout evaluated at runtime" else return 4
+  {-# INLINE alignment #-}
   alignment _ = 4
   peekByteOff p off = ImportedField <$> peekByteOff p off
   pokeByteOff p off (ImportedField x) = pokeByteOff p off x
@@ -32,3 +36,12 @@ newtype ExternalBox = ExternalBox External
 -- The imported methods for this record also refer to the layout of External.
 data NestedExternal = NestedExternal Word8 External Word16
   deriving (Eq, Show, Generic, GStorable)
+
+-- GHC can disambiguate repeated layout method names with a suffix.
+data Request = Request NestedExternal Word32 deriving (Eq, Show, Generic, GStorable)
+data Envelope = Envelope Word32 Request deriving (Eq, Show, Generic, GStorable)
+
+-- A specialised method can refer directly to ImportedField's sizeOf.
+data ExternalPair a = ExternalPair a Word8 deriving (Eq, Show, Generic)
+instance Storable a => GStorable (ExternalPair a) where
+  {-# SPECIALIZE instance GStorable (ExternalPair ImportedField) #-}

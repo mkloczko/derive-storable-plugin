@@ -10,7 +10,7 @@ import Control.Monad (forM_, unless)
 import Data.Functor.Identity (Identity(..))
 import Data.IORef
 import Data.Word
-import External (External(..), ExternalBox(..), ImportedField(..), NestedExternal(..))
+import External
 import Foreign.Marshal.Alloc (allocaBytesAligned)
 import Foreign.Marshal.Utils (fillBytes)
 import Foreign.Ptr (Ptr, plusPtr)
@@ -32,7 +32,11 @@ newtype Imported = Imported External
   deriving stock (Eq, Show)
   deriving newtype GStorable
 
-newtype ImportedNested = ImportedNested NestedExternal
+newtype ImportedSpecial = ImportedSpecial (ExternalPair ImportedField)
+  deriving stock (Eq, Show)
+  deriving newtype GStorable
+
+newtype ImportedNested = ImportedNested Envelope
   deriving stock (Eq, Show)
   deriving newtype GStorable
 
@@ -377,13 +381,21 @@ checkImports =
     expect (8 :: Word8) =<< peekByteOff p (off + 12)
     expect (0x5a :: Word8) =<< peekByteOff p (off + 16)
 
+    let special = ImportedSpecial (ExternalPair (ImportedField 42) 6)
+    checkRoundTrip p off (8, 4) special
+    expect (42 :: Word32) =<< peekByteOff p off
+    expect (6 :: Word8) =<< peekByteOff p (off + 4)
+
     let nested = NestedExternal 2 external 0x7654
+        envelope = Envelope 17 (Request nested 39)
     fillBytes p 0x5a 32
-    checkRoundTrip p off (16, 4) (ImportedNested nested)
-    expect (2 :: Word8) =<< peekByteOff p off
-    expect (0x1234 :: Word32) =<< peekByteOff p (off + 4)
-    expect (6 :: Word8) =<< peekByteOff p (off + 8)
-    expect (0x7654 :: Word16) =<< peekByteOff p (off + 12)
+    checkRoundTrip p off (24, 4) (ImportedNested envelope)
+    expect (17 :: Word32) =<< peekByteOff p off
+    expect (2 :: Word8) =<< peekByteOff p (off + 4)
+    expect (0x1234 :: Word32) =<< peekByteOff p (off + 8)
+    expect (6 :: Word8) =<< peekByteOff p (off + 12)
+    expect (0x7654 :: Word16) =<< peekByteOff p (off + 16)
+    expect (39 :: Word32) =<< peekByteOff p (off + 20)
     fillBytes p 0x5a 32
     let boxed = ExternalBox (External (ImportedField 0x4321) 47)
     checkRoundTrip p off (24, 4) (WithExternal nested boxed)

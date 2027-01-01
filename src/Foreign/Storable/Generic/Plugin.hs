@@ -53,7 +53,7 @@ import Foreign.Storable.Generic.Plugin.Internal.Error
 import Foreign.Storable.Generic.Plugin.Internal.Predicates
     (isGStorableMethodId, isGStorableInstId, isSpecGStorableInstId,
      isSizeOfId, isAlignmentId, isPeekId, isPokeId)
-import Foreign.Storable.Generic.Plugin.Internal.Types (getConcreteGStorableType, getGStorableInstType)
+import Foreign.Storable.Generic.Plugin.Internal.Types (getConcreteGStorableType, getGStorableInstType, getSizeType)
 
 -- | The plugin itself.
 plugin :: Plugin
@@ -341,12 +341,15 @@ exposeLayouts seen = go
   where
     go (Var f)
         | not (f `elemVarSet` seen)
-        , isGStorableInstId f || isSpecGStorableInstId f
-        -- Also handle generated aliases of the read and write methods.
-        -- A counting tick on an alias can prevent GHC from inlining it.
-        , let name = occNameString (getOccName f)
-        , isDefaultInlinePragma (idInlinePragma f) ||
-          "_$cgsizeOf" `isSuffixOf` name || "_$cgalignment" `isSuffixOf` name
+        , isGlobalId f
+        -- GHC disambiguates generated names with numeric suffixes.
+        -- A specialised layout may call a Storable field method directly.
+        , let generic = isGStorableInstId f || isSpecGStorableInstId f
+              name = occNameString (getOccName f)
+              storable = "$fStorable" `isPrefixOf` name || "$s$fStorable" `isPrefixOf` name
+        , generic || storable
+        , isJust (getSizeType (varType f)) ||
+          (generic && isDefaultInlinePragma (idInlinePragma f))
         , Just template <- importedMethod f
         = exposeLayouts (extendVarSet seen f) template
     go (App f x) = App (go f) (go x)
