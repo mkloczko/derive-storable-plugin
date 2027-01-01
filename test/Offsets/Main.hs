@@ -227,6 +227,12 @@ smallOffset = calcOffsets [(staticSize + 1, 1), (1, 1)] !! 1
 selectedEnd :: [Int] -> Int
 selectedEnd xs = if smallOffset == 2 then xs !! 0 else xs !! 1
 
+data FieldTag = FieldTag Word8
+
+{-# NOINLINE decodeTag #-}
+decodeTag :: Word8 -> FieldTag
+decodeTag tag = FieldTag (tag `mod` 3)
+
 instance GStorable Selected where
   gsizeOf _ = 7
   galignment _ = 1
@@ -239,16 +245,18 @@ instance GStorable Selected where
         -- Choosing the list leaves the index unchanged. The shared
         -- offset used in the test must still fold.
         fields = [other, wide, smallOffset]
-        field | wide == 4 = reverse fields !! fromIntegral tag
-              | otherwise = fields !! fromIntegral tag
+        -- The two copies of the inner table can float separately.
+        field | wide == 4 = reverse fields !! ([0, 1, 2] !! fromIntegral tag)
+              | otherwise = fields !! ([0, 1, 2] !! fromIntegral tag)
     Selected tag <$> peekByteOff p (off + field)
   gpokeByteOff _ _ (Selected tag _) | tag > 2 = fail "invalid tag"
   gpokeByteOff p off (Selected tag x) = do
     pokeByteOff p off tag
-    -- GHC can float out two different bindings for the same zero.
-    let fields = [selectedOffset tag, 1]
-        field | smallOffset == 2 = fields !! 0
-              | otherwise = reverse fields !! 0
+    -- Decoding the tag changes only the list. GHC can also float
+    -- out two different bindings for the same zero.
+    let field | smallOffset == 2 = case decodeTag tag of
+                  FieldTag k -> [selectedOffset k, 1] !! 0
+              | otherwise = [1, selectedOffset tag] !! 0
     pokeByteOff p (off + field) x
 
 -- A polymorphic dictionary and its concrete specialisation coexist.

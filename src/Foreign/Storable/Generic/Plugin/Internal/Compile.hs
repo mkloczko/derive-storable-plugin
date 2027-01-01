@@ -611,30 +611,38 @@ selector scope = snd . indexInfo scope
 -- list. An offset used in that condition can still be folded.
 choosesIndex :: [OffsetScope] -> VarSet -> [Alt Id] -> Bool
 choosesIndex scope inputs alts@(_:_:_) = case traverse lookupBranch alts of
-    Just ((ix, local) : rest) ->
+    Just ((ix, table, local) : rest) ->
         let first = extendCoreMap emptyCoreMap ix ()
-            differs (i, bound) = bound || isNothing (lookupCoreMap first i)
+            differs (i, t, bound) = bound || t /= table || isNothing (lookupCoreMap first i)
         in local || any differs rest
     _ -> False
   where
     lookupBranch (Alt _ xs rhs) = do
         (ix, nested) <- lookupResult (stripTicksE (const True) rhs)
         -- Alternatives may reuse uniques for distinct binders.
-        let free = exprFreeVars ix
-        return (ix, nested || any (`elemVarSet` free) xs)
+        let (key, table) = fromMaybe (ix, Nothing) (tableIndex ix)
+        return (key, table, nested || dependsOn xs ix)
 
-    -- The branches can first unpack a tag, or even use an earlier
-    -- lookup to compute the final index. Include those bindings in
-    -- the comparison so each operand stays in its own scope.
+    dependsOn xs ix = any (`elemVarSet` free) xs
+      where free = exprFreeVars ix
+
+    -- Compare only the bindings needed by the index. A branch can
+    -- unpack a tag just to build the list. Retain an earlier lookup
+    -- as well, since it can have a different index of its own.
     lookupResult e
         | Just (_, _, ix, _) <- lookupParts scope e = Just (literal ix, False)
     lookupResult (Cast e _) = lookupResult e
     lookupResult (Let b e) = do
         (ix, nested) <- lookupResult e
-        return (Let b ix, nested)
+        let key | dependsOn (bindersOfBinds [b]) ix = Let b ix
+                | otherwise = ix
+        return (key, nested)
     lookupResult (Case e b _ [Alt c xs rhs])
         | Just (ix, nested) <- lookupResult rhs =
-            Just (Case e b (exprType ix) [Alt c xs ix], nested)
+            let key | dependsOn (b : xs) ix || isJust (lookupResult e) =
+                        Case e b (exprType ix) [Alt c xs ix]
+                    | otherwise = ix
+            in Just (key, nested)
     lookupResult (Case e b _ branches) = do
         (ix, nested) <- lookupResult e
         -- An inlined indexing loop can be behind a sign check. The
@@ -644,9 +652,40 @@ choosesIndex scope inputs alts@(_:_:_) = case traverse lookupBranch alts of
         return (ix, nested || any used branches)
     lookupResult _ = Nothing
 
+    -- In xs !! (table !! i), GHC can float out separate copies of
+    -- an identical literal table. Compare the entries and the index,
+    -- keeping the call stacks on the original lookups. The worker
+    -- version unboxes the inner result first.
+    tableIndex (Case e _ _ [Alt (DataAlt box) [x] (Var v)])
+        | box == intDataCon, x == v = tableIndex e
+    tableIndex (Case e b _ [Alt c xs rhs]) = do
+        (ix, t) <- tableIndex rhs
+        return (Case e b (exprType ix) [Alt c xs ix], t)
+    tableIndex (Let b e) = do
+        (ix, t) <- tableIndex e
+        return (Let b ix, t)
+    tableIndex e = do
+        (i, xs, ix, _) <- lookupParts scope e
+        guard (isIndexer i)
+        ns <- entries emptyVarSet xs
+        return (literal ix, Just ns)
+
+    entries seen (Var i)
+        | not (i `elemVarSet` seen)
+        , CoreUnfolding{uf_tmpl = e} <- unfoldingInfo (idInfo i)
+        = entries (extendVarSet seen i) (stripTicksE (const True) e)
+    entries seen xs = case collectArgs xs of
+        (Var nil, [Type _]) | nil == dataConWorkId nilDataCon -> Just []
+        (Var cons, [Type _, x, rest])
+            | cons == dataConWorkId consDataCon
+            , App (Var box) (Lit n) <- literal x
+            , box == dataConWorkId intDataCon -> (n :) <$> entries seen rest
+        _ -> Nothing
+
     -- Separate branches can refer to distinct floated copies of I# n.
     literal (Var i)
-        | CoreUnfolding{uf_tmpl = arg@(App (Var box) (Lit _))} <- unfoldingInfo (idInfo i)
+        | CoreUnfolding{uf_tmpl = e} <- unfoldingInfo (idInfo i)
+        , arg@(App (Var box) (Lit _)) <- stripTicksE (const True) e
         , box == dataConWorkId intDataCon = arg
     literal e = e
 choosesIndex _ _ _ = False
