@@ -48,7 +48,7 @@ import GHC.Types.Tickish (tickishCounts)
 import GHC.Plugins (tickishCounts)
 #endif
 import GHC.Plugins (collectArgsTicks, stripTicksTopE, stripTicksE)
-import GHC.Plugins (collectArgs, collectBinders, mkLams, exprType, nameModule_maybe, moduleName, moduleNameString,
+import GHC.Plugins (collectArgs, exprType, nameModule_maybe, moduleName, moduleNameString,
                      VarSet, isEmptyVarSet, emptyVarSet, unionVarSet, unionVarSets, elemVarSet, mkVarSet, intersectsVarSet)
 import GHC.Plugins (localiseId, setIdNotExported, mkEmptySubst, mkInScopeSet, exprFreeVars, extendVarSetList, substExpr)
 import GHC.Core (Bind(..),Expr(..), CoreExpr, CoreBind, CoreProgram, Alt(..), AltCon(..), isId, Unfolding(..))
@@ -89,7 +89,7 @@ import GHC.Builtin.Names  (buildIdKey, augmentIdKey)
 import GHC.Builtin.Types.Prim (intPrimTy, intPrimTyCon)
 #elif MIN_VERSION_GLASGOW_HASKELL(8,2,1,0)
 import GhcPlugins (collectArgsTicks, stripTicksTopE, stripTicksE, tickishCounts)
-import GhcPlugins (collectArgs, collectBinders, mkLams, exprType, nameModule_maybe, moduleName, moduleNameString,
+import GhcPlugins (collectArgs, exprType, nameModule_maybe, moduleName, moduleNameString,
                      VarSet, isEmptyVarSet, emptyVarSet, unionVarSet, unionVarSets, elemVarSet, mkVarSet, intersectsVarSet)
 import GhcPlugins (localiseId, setIdNotExported, mkEmptySubst, mkInScopeSet, exprFreeVars, extendVarSetList, substExpr)
 import CoreSyn (Bind(..),Expr(..), CoreExpr, CoreBind, CoreProgram, Alt, AltCon(..), isId, Unfolding(..))
@@ -268,18 +268,22 @@ intToExpr t i = Lam wild $ App fun arg
           wild= mkWildValBinder t
 #endif
 
--- | Replace only a closed Int body. In particular a method can be an
--- alias or an unapplied worker, or depend on its argument. Never interpret
--- a function as an Int or install just the body as a complete method.
+-- | Newtype deriving can cast the whole method. Rebuild the cast
+-- around the lambda so the replacement still takes the newtype.
+-- Only interpret a closed Int, including any cast on the result.
 intSubstitution :: CoreBind -> CoreM (Either Error CoreBind)
-intSubstitution b@(NonRec i rhs)
-    | (args, body) <- collectBinders rhs
-    , returns intTyCon body = do
+intSubstitution b@(NonRec i rhs) = go (NonRec i) rhs
+  where
+    go rebuild (Lam x e) = go (rebuild . Lam x) e
+    go rebuild (Tick t e) = go (rebuild . Tick t) e
+    go rebuild body | returns intTyCon body = do
         result <- tryCompileExpr i body
         return $ case result of
-            Right n -> Right (NonRec i (mkLams args (boxedInt n)))
+            Right n -> Right (rebuild (boxedInt n))
             Left (CompilationError _ err) -> Left (CompilationError b err)
             Left err -> Left err
+    go rebuild (Cast e co) = go (rebuild . (`Cast` co)) e
+    go _ _ = return $ Left $ CompilationNotSupported b
 intSubstitution b = return $ Left $ CompilationNotSupported b
 
 -----------------------

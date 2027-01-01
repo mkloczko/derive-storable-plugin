@@ -115,6 +115,22 @@ main = do
     expect (23 :: Word32) =<< peekByteOff p (off + 4)
     expect (43 :: Word16) =<< peekByteOff p (off + 12)
     expect wrapped =<< gpeekByteOff p off
+
+    let inner = NewInner (Inner 7 (Field 23) 9)
+        record = WithNewtype 42 inner (Field 0xfedcba98)
+    expect 12 (gsizeOf inner)
+    expect 4 (galignment inner)
+    expect 20 (sizeOf record)
+    expect 4 (alignment record)
+    fillBytes p 0x5a 32
+    pokeByteOff p off record
+    expect (42 :: Word8) =<< peekByteOff p off
+    expect (7 :: Word8) =<< peekByteOff p (off + 4)
+    expect (23 :: Word32) =<< peekByteOff p (off + 8)
+    expect (9 :: Word16) =<< peekByteOff p (off + 12)
+    expect (0xfedcba98 :: Word32) =<< peekByteOff p (off + 16)
+    expect record =<< peekByteOff p off
+
     expect 20 (sizeOf value)
     expect 4 (alignment value)
     fillBytes p 0x5a 32

@@ -1,4 +1,5 @@
 {-# LANGUAGE CPP, DeriveAnyClass, DeriveGeneric #-}
+{-# LANGUAGE DerivingStrategies, GeneralizedNewtypeDeriving #-}
 {-# OPTIONS_GHC -fplugin=Foreign.Storable.Generic.Plugin #-}
 {-# OPTIONS_GHC -fplugin-opt=Foreign.Storable.Generic.Plugin:-crash #-}
 module Layout where
@@ -54,6 +55,15 @@ data Outer = Outer Word16 Inner Word32 deriving (Eq, Show, Generic, GStorable)
 
 -- The dependency on Inner is hidden below a Storable wrapper.
 data Wrapped = Wrapped (Identity Inner) Word16 deriving (Eq, Show, Generic, GStorable)
+
+-- GHC casts Inner's methods to the newtype. The final Field also
+-- detects runtime layout work in the enclosing record itself.
+newtype NewInner = NewInner Inner
+  deriving stock (Eq, Show)
+  deriving newtype GStorable
+
+data WithNewtype = WithNewtype Word8 NewInner Field
+  deriving (Eq, Show, Generic, GStorable)
 
 #ifdef GSTORABLE_SUMTYPES
 -- Exercise both sides of the nested generic sum, including subtree counts.
