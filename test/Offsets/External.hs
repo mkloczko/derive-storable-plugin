@@ -4,7 +4,7 @@
 -- must simplify the imported methods themselves.
 module External
     ( External(..), ExternalBox(..), ImportedField(..), NestedExternal(..)
-    , Request(..), Envelope(..), ExternalPair(..)
+    , Request(..), Envelope(..), ExternalPair(..), fieldAlignment
     ) where
 
 import Data.Functor.Identity (Identity)
@@ -29,6 +29,10 @@ instance Storable ImportedField where
   pokeByteOff p off (ImportedField x) = pokeByteOff p off x
 
 data External = External ImportedField Word8 deriving (Eq, Show, Generic, GStorable)
+
+-- GHC can rename the exported INLINE method to this alias.
+fieldAlignment :: External -> Int
+fieldAlignment = alignment
 
 newtype ExternalBox = ExternalBox External
   deriving stock (Eq, Show)

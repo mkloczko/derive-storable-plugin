@@ -29,7 +29,7 @@ module Foreign.Storable.Generic.Plugin.Internal.Compile
     , isLitOrGlobal
     , inScopeAll
     , isIndexer
-    , isOffsets
+    , isLayoutCall
     , caseExprIndex
     -- GStorable compilation-substitution
     , compileGStorableBind
@@ -418,11 +418,18 @@ isLayoutHelper = fromModule "Foreign.Storable.Generic.Tools"
 untick :: CoreExpr -> CoreExpr
 untick = stripTicksTopE (not . tickishCounts)
 
+-- GHC can float a layout out before inlining the last field method.
+isLayoutCall :: CoreExpr -> Bool
+isLayoutCall = layoutCall ["calcOffsets", "calcSize", "calcAlignment", "$wcalcSize", "$wcalcAlignment"]
+
 isOffsets :: CoreExpr -> Bool
-isOffsets e
+isOffsets = layoutCall ["calcOffsets"]
+
+layoutCall :: [String] -> CoreExpr -> Bool
+layoutCall names e
     -- The simplifier can float the worker for zip around calcOffsets.
-    | Let _ body <- untick e = isOffsets body
-    | App fun _ <- untick e, Var f <- untick fun = isLayoutHelper ["calcOffsets"] f
+    | Let _ body <- untick e = layoutCall names body
+    | App fun _ <- untick e, Var f <- untick fun = isLayoutHelper names f
     | otherwise = False
 
 offsetList :: [OffsetScope] -> CoreExpr -> CoreExpr

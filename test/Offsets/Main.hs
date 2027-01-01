@@ -382,6 +382,7 @@ checkImports =
   allocaBytesAligned 32 4 $ \p -> forM_ [4, 8] $ \off -> do
     let external = External (ImportedField 0x1234) 6
         imported = Imported external
+    expect 4 (fieldAlignment external)
     expect 8 (gsizeOf imported)
     expect 4 (galignment imported)
     gpokeByteOff p off imported

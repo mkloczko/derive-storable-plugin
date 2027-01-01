@@ -41,10 +41,10 @@ import GHC.Core.Rules (roughTopNames)
 import Data.Maybe
 #if !MIN_VERSION_GLASGOW_HASKELL(8,6,0,0)
 import Data.Int (Int32)
-import Foreign.Storable.Generic.Plugin.Internal.Compile (isOffsets)
 #endif
 
 import Foreign.Storable.Generic.Plugin.Internal
+import Foreign.Storable.Generic.Plugin.Internal.Compile (isLayoutCall)
 import Data.IORef
 import Data.List
 import Control.Monad (unless, when)
@@ -297,8 +297,7 @@ importedMethod = follow emptyVarSet
         | otherwise = generated f >>= method (extendVarSet seen f)
     method seen (Tick t e) = Tick t <$> method seen e
     method seen (Cast e co) = (`Cast` co) <$> method seen e
-    method seen (Var v)
-        | isGStorableInstId v || isSpecGStorableInstId v = follow seen v
+    method seen (Var v) = follow seen v
     method _ (Lam x e) = Lam x <$> value e
     method _ _ = Nothing
     value (Tick t e) = Tick t <$> value e
@@ -335,10 +334,7 @@ exposeImportedMethods binds = map (mapBindingRhs expose) binds
         -- GHC may have just specialised an imported method locally.
         -- Its body can still use the field's exported layout aliases.
         | i `elemVarSet` workers || isSpecGStorableInstId i = exposeLayouts emptyVarSet rhs
-#if !MIN_VERSION_GLASGOW_HASKELL(8,6,0,0)
-        -- The first simplifier can already have floated the list out.
-        | isOffsets rhs = exposeLayouts emptyVarSet rhs
-#endif
+        | isLayoutCall rhs = exposeLayouts emptyVarSet rhs
         | otherwise = rhs
 
     go (Tick t e) = Tick t (go e)
@@ -356,13 +352,10 @@ exposeLayouts seen = go
     go (Var f)
         | not (f `elemVarSet` seen)
         , isGlobalId f
-        -- GHC disambiguates generated names with numeric suffixes.
-        -- A specialised layout may call a Storable field method directly.
+        -- GHC can replace an exported field method with a user alias.
+        -- Its INLINE body and concrete signature survive the rename.
         , let generic = isGStorableInstId f || isSpecGStorableInstId f
-              name = occNameString (getOccName f)
-              storable = "$fStorable" `isPrefixOf` name || "$s$fStorable" `isPrefixOf` name
-        , generic || storable
-        , isJust (getSizeType (varType f)) ||
+        , maybe False noFreeVarsOfType (getSizeType (varType f)) ||
           (generic && isDefaultInlinePragma (idInlinePragma f))
         , Just template <- importedMethod f
         = exposeLayouts (extendVarSet seen f) template
@@ -402,18 +395,14 @@ putPasses flags todos ph0 sp = do
             exposeSpecialised (exposeEvidence guts) >>= deferInlining deferred
         special = CoreDoPluginPass "GStorable - defer specialisations" $ \guts ->
             deferInlining deferred guts {mg_binds = exposeImportedMethods (mg_binds guts)}
-#if !MIN_VERSION_GLASGOW_HASKELL(8,6,0,0)
-        -- Inlining a specialised instance can introduce another record
-        -- with its own field counts. Expose them before the next phase
-        -- floats its offsets out of the method.
+        -- Inlining a specialised instance can reveal more imported
+        -- field layouts, sometimes in separate top-level bindings.
+        -- Expose them while the next simplifier can still reduce them.
         fields = CoreDoPluginPass "GStorable - expose field layouts" $ \guts ->
             return guts {mg_binds = exposeImportedMethods (mg_binds guts)}
         prepareFields (t@CoreDoSimplify{} : ts) = t : fields : ts
         prepareFields (t : ts) = t : prepareFields ts
         prepareFields [] = []
-#else
-        prepareFields = id
-#endif
         new_todos = prepare : concat [before_spec, [special, ordering], prepareFields before_ph0,
                                       [substitute], after_ph0]
     return new_todos
