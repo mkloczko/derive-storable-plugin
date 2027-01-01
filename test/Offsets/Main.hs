@@ -22,7 +22,7 @@ import GHC.Generics (Generic)
 import GHC.TypeLits (Nat)
 import Layout hiding (galignment)
 import qualified Layout
-import Specialised
+import Specialised (Layer(..))
 import System.Environment (lookupEnv, setEnv)
 import System.IO.Unsafe (unsafePerformIO)
 

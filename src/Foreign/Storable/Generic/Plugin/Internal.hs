@@ -139,12 +139,14 @@ groupTypes_info flags types = do
     printer types
 
 
--- | Find GStorable identifiers, obtain their types, and calculate
--- the order of compilation.
+-- | Order concrete instance dictionaries. A method name alone can
+-- introduce a spurious layer for a field belonging to another class.
 groupTypes :: Flags -> IORef [[Type]] -> ModGuts -> CoreM ModGuts
 groupTypes flags type_order_ref guts = do
-    let ids = filter isGStorableId (concatMap getIdsBind (mg_binds guts))
-        types = mapMaybe (getConcreteGStorableType . varType) ids
+    let types = [t | i <- concatMap getIdsBind (mg_binds guts)
+                   , isGStorableInstId i || isSpecGStorableInstId i
+                   , Just t <- [getGStorableInstType (varType i)]
+                   , noFreeVarsOfType t]
         (type_order, _) = calcGroupOrder types
     groupTypes_info flags type_order
     liftIO $ writeIORef type_order_ref type_order
