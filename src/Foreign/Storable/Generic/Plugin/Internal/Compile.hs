@@ -414,11 +414,10 @@ isOffsets e
     | App fun _ <- untick e, Var f <- untick fun = isLayoutHelper ["calcOffsets"] f
     | otherwise = False
 
-offsetList :: [OffsetScope] -> CoreExpr -> Maybe CoreExpr
+offsetList :: [OffsetScope] -> CoreExpr -> CoreExpr
 offsetList scope e
-    | isOffsets e = Just e
-    | Just (IntList _ list) <- lookupScope scope (untick e) = Just list
-    | otherwise = Nothing
+    | Just (IntList _ list) <- lookupScope scope (untick e) = list
+    | otherwise = e
 
 -- See Note [Offset substitution]. replaceIds brings a floated loop back
 -- into the expression as a local recursive binding.
@@ -431,10 +430,19 @@ indexer f = case collectArgs (stripTicksE (not . tickishCounts) f) of
         , xs == arg
         , [Alt (DataAlt nil) [] onEmpty, Alt (DataAlt cons) [y, ys] step] <- alts
         , nil == nilDataCon, cons == consDataCon
-        , any (listFunction ["tooLarge", "$wtooLarge"]) (getIdsExpr onEmpty)
+        , indexError ix onEmpty
         , indexStep loop ix y ys step
         -> Just loop
     _ -> Nothing
+
+-- Some versions of base apply a lambda that discards the index.
+-- A traversal with another (!!) in its fallback also mentions tooLarge.
+-- Only accept the error call itself.
+indexError :: Id -> CoreExpr -> Bool
+indexError ix (App (Lam _ e) (Var i)) | i == ix = indexError ix e
+indexError _ e = case collectArgs e of
+    (Var f, _) -> listFunction ["tooLarge", "$wtooLarge"] f
+    _ -> False
 
 -- Merely mentioning the head, tail and index also matches user-defined
 -- traversals. (!!) returns the head at zero and decrements on the tail.
@@ -483,13 +491,16 @@ lookupParts scope e = do
     case body of
         App fun ix
             | App f offsets <- untick fun
-            , Just list <- offsetList scope offsets
             , Just i <- indexer (wrap f)
+            , let list = offsetList scope offsets
             -> Just (i, list, ix, wrap . App (App f list))
         _ -> Nothing
 
 offsetLookup :: [OffsetScope] -> LookupParts -> Maybe (Id, CoreExpr)
-offsetLookup scope (i, _, ix, rebuild) = do
+offsetLookup scope (i, list, ix, rebuild) = do
+    -- Recognise the lookup before checking its list. Even if a tick
+    -- hides calcOffsets, descending into its index could force it.
+    guard (isOffsets list)
     let index = indexOperand scope ix
         call = rebuild index
     guard (closed call && returns intTyCon call && exprOkForSpeculation index)
@@ -509,7 +520,7 @@ indexInputs :: [OffsetScope] -> CoreExpr -> VarSet
 indexInputs scope = collect
   where
     collect e
-        | Just (_, list, ix, _) <- lookupParts scope e, closed list = exprFreeVars ix
+        | Just (_, list, ix, _) <- lookupParts scope e, isOffsets list = exprFreeVars ix
     collect (App a b) = collect a `unionVarSet` collect b
     collect (Cast e _) = collect e
     collect (Tick _ e) = collect e
@@ -549,10 +560,13 @@ payloadLayout e
 -- 8.4 can leave a boxed field count from the library's KnownNat worker.
 safeIndexInput :: CoreExpr -> Bool
 #if !MIN_VERSION_GLASGOW_HASKELL(8,6,0,0)
+-- Wide records can combine several boxed counts before a lookup.
+safeIndexInput (Case arg _ _ [Alt (DataAlt box) [_] e])
+    | box == intDataCon = safeIndexInput arg && safeIndexInput e
 safeIndexInput (Case arg _ _ [Alt DEFAULT [] e])
     | (Var f, _) <- collectArgs arg
     , fromModule "Foreign.Storable.Generic.Tools.TypeFuns" ["$wnoFields"] f
-    = exprOkForSpeculation e
+    = safeIndexInput e
 #endif
 safeIndexInput e = exprOkForSpeculation e
 
@@ -589,7 +603,10 @@ boxedInt = App (Var (dataConWorkId intDataCon)) . intLiteral
 offsetSubstitutionTree :: [OffsetScope] -> CoreExpr -> CoreM (Either Error CoreExpr)
 offsetSubstitutionTree initial root = Right <$> go initial root
   where
-    inputs = indexInputs initial root
+    -- Only the dependency scan looks through counting ticks. In an HPC
+    -- build a tick on a shared offsets list can hide the outer lookup.
+    -- Keep its index lazy even when we cannot fold that lookup.
+    inputs = indexInputs initial (stripTicksE (const True) root)
 
     go :: [OffsetScope] -> CoreExpr -> CoreM CoreExpr
     go _ e@(Var _) = pure (fromMaybe e (inScopeAll initial e))

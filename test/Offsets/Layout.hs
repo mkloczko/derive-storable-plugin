@@ -57,6 +57,11 @@ data Outer = Outer Word16 Inner Word32 deriving (Eq, Show, Generic, GStorable)
 -- the worker for each method. The first field detects a missed fold.
 data Four = Four Field Word16 Word32 Word8 deriving (Eq, Show, Generic, GStorable)
 
+-- Sixteen fields give older GHCs nested unboxings of field counts.
+data Wide = Wide Field Field Field Field Field Field Field Field
+                 Field Field Field Field Field Field Field Field
+  deriving (Eq, Show, Generic, GStorable)
+
 -- The dependency on Inner is hidden below a Storable wrapper.
 data Wrapped = Wrapped (Identity Inner) Word16 deriving (Eq, Show, Generic, GStorable)
 
