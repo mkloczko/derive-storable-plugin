@@ -195,6 +195,8 @@ import Data.Maybe
 import GHC.Core.Map.Expr (emptyCoreMap, extendCoreMap, lookupCoreMap)
 #elif MIN_VERSION_GLASGOW_HASKELL(9,0,0,0)
 import GHC.Core.Map (emptyCoreMap, extendCoreMap, lookupCoreMap)
+#elif MIN_VERSION_GLASGOW_HASKELL(8,6,0,0)
+import CoreMap (emptyCoreMap, extendCoreMap, lookupCoreMap)
 #else
 import TrieMap (emptyCoreMap, extendCoreMap, lookupCoreMap)
 #endif
