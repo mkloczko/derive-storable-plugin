@@ -59,8 +59,16 @@ staticSize = unsafePerformIO $ do
   running <- lookupEnv "DERIVE_STORABLE_PLUGIN_STATIC_SIZE"
   if running == Just "1" then fail "valid lookup left at runtime" else return 1
 
--- Both branches contain a closed lookup. Failure in the first must
--- neither abort compilation under -crash nor prevent folding the second.
+-- Detect premature evaluation without making a failing test hang. An
+-- opaque call can diverge even when it has no free variables.
+{-# NOINLINE runtimeIndex #-}
+runtimeIndex :: Int -> Int
+runtimeIndex i = unsafePerformIO $ do
+  running <- lookupEnv "DERIVE_STORABLE_PLUGIN_STATIC_SIZE"
+  return (if running == Just "1" then i else 0)
+
+-- A failed lookup and an opaque index must both stay in their own
+-- branches without preventing the static lookup from folding.
 newtype Guarded = Guarded Word8 deriving (Eq, Show)
 
 instance GStorable Guarded where
@@ -68,6 +76,7 @@ instance GStorable Guarded where
   galignment _ = 1
   gpeekByteOff p off =
     let delta | off == 0 = calcOffsets [(1, 1)] !! 3
+              | off == 1 = calcOffsets [(1, 1), (1, 1)] !! runtimeIndex 1
               | otherwise = calcOffsets [(staticSize, 1), (1, 1)] !! 1
     in Guarded <$> peekByteOff p (off + delta)
   gpokeByteOff p off (Guarded x) = pokeByteOff p (off + 1) x
@@ -109,6 +118,9 @@ main = do
     expect other =<< gpeekByteOff p 2
     gpokeByteOff p 2 (Guarded 17)
     expect (Guarded 17) =<< gpeekByteOff p 2
+    fillBytes p 0x5a 8
+    gpokeByteOff p 1 (Guarded 19)
+    expect (Guarded 19) =<< gpeekByteOff p 1
     bad <- try (gpeekByteOff p 0) :: IO (Either ErrorCall Guarded)
     case bad of
       Left _ -> return ()

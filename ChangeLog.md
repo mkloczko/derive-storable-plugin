@@ -14,9 +14,9 @@
   indexing loops. Fold sum payload alignment and constructor counts.
   Defer inlining so callers in the instance module use the optimised
   methods too. Test both static and runtime-dependent layouts.
-* Preserve whole methods on evaluation failure and leave failed offset
-  lookups in their original branches. Order substitutions by actual Core
-  dependencies, including wrapped fields and calls within one instance.
+* Preserve whole methods on evaluation failure. Leave failed lookups
+  and opaque indices in their original branches. Order substitutions by
+  Core dependencies, including wrapped fields and calls within one instance.
 * Optimise concrete specialisations and local calls to handwritten methods.
   Report skipped polymorphic methods consistently. Recognise indexing
   loops under debug annotations and in join points.

@@ -47,7 +47,7 @@ import GHC.Types.Tickish (tickishCounts)
 #else
 import GHC.Plugins (tickishCounts)
 #endif
-import GHC.Plugins (collectArgsTicks, stripTicksTopE, stripTicksE)
+import GHC.Plugins (collectArgsTicks, stripTicksTopE, stripTicksE, exprOkForSpeculation)
 import GHC.Plugins (collectArgs, exprType, nameModule_maybe, moduleName, moduleNameString,
                      VarSet, isEmptyVarSet, emptyVarSet, unionVarSet, unionVarSets, elemVarSet, mkVarSet, intersectsVarSet)
 import GHC.Plugins (localiseId, setIdNotExported, mkEmptySubst, mkInScopeSet, exprFreeVars, extendVarSetList, substExpr)
@@ -88,7 +88,7 @@ import GHC.Core.Opt.Monad (putMsg, putMsgS)
 import GHC.Builtin.Names  (buildIdKey, augmentIdKey)
 import GHC.Builtin.Types.Prim (intPrimTy, intPrimTyCon)
 #elif MIN_VERSION_GLASGOW_HASKELL(8,2,1,0)
-import GhcPlugins (collectArgsTicks, stripTicksTopE, stripTicksE, tickishCounts)
+import GhcPlugins (collectArgsTicks, stripTicksTopE, stripTicksE, tickishCounts, exprOkForSpeculation)
 import GhcPlugins (collectArgs, exprType, nameModule_maybe, moduleName, moduleNameString,
                      VarSet, isEmptyVarSet, emptyVarSet, unionVarSet, unionVarSets, elemVarSet, mkVarSet, intersectsVarSet)
 import GhcPlugins (localiseId, setIdNotExported, mkEmptySubst, mkInScopeSet, exprFreeVars, extendVarSetList, substExpr)
@@ -461,8 +461,9 @@ lookupParts scope e = do
 offsetLookup :: [OffsetScope] -> CoreExpr -> Maybe (Id, CoreExpr)
 offsetLookup scope e = do
     (i, _, ix, rebuild) <- lookupParts scope e
-    let call = rebuild (indexOperand scope ix)
-    guard (closed call && returns intTyCon call)
+    let index = indexOperand scope ix
+        call = rebuild index
+    guard (closed call && returns intTyCon call && exprOkForSpeculation index)
     return (i, call)
 
 -- A shared index can depend on an already unboxed field count.
@@ -513,6 +514,18 @@ payloadLayout e
                 Just (f, App (Var (dataConWorkId intDataCon)) e, intLiteral)
         _ -> Nothing
     | otherwise = Nothing
+
+-- A closed index can still diverge in an untaken branch. Check both the
+-- final operand and any expression unboxed to compute it. GHC 8.2 and
+-- 8.4 can leave a boxed field count from the library's KnownNat worker.
+safeIndexInput :: CoreExpr -> Bool
+#if !MIN_VERSION_GLASGOW_HASKELL(8,6,0,0)
+safeIndexInput (Case arg _ _ [Alt DEFAULT [] e])
+    | (Var f, _) <- collectArgs arg
+    , fromModule "Foreign.Storable.Generic.Tools.TypeFuns" ["$wnoFields"] f
+    = exprOkForSpeculation e
+#endif
+safeIndexInput e = exprOkForSpeculation e
 
 -- GHC 8.2 and 8.4 may inline a sum subtree's KnownNat conversion.
 -- Look for the Integer -> Natural -> Int conversion of a literal.
@@ -575,7 +588,7 @@ offsetSubstitutionTree initial root = Right <$> go initial root
     go scope (Case scrut b t alts)
         | [Alt (DataAlt con) [x] rhs] <- alts
         , con == intDataCon
-        , x `elemVarSet` inputs || inlinedArity scrut
+        , (x `elemVarSet` inputs && safeIndexInput scrut) || inlinedArity scrut
         , closed scrut = do
             value <- exprToIntVal x scrut
             case value of
