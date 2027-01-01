@@ -239,12 +239,10 @@ gstorableSubstitution flags type_order_ref guts = do
         -- to expand when compiling the local wrapper.
         types = concat type_hierarchy
         candidate i = isGStorableMethodId i && maybe False (`elemType` types) (methodType i)
-        predicate = toIsBind candidate
-
-        (gstorable_binds,rest) = partition predicate binds
-        -- Check if there are any recursives somehow
-        -- The plugin won't be able to handle them.
-        nonrecs = filter isNonRecBind gstorable_binds
+        -- Only schedule standalone methods. Recursive field methods
+        -- remain in scope as helpers for the instances that use them.
+        predicate b = isNonRecBind b && toIsBind candidate b
+        (nonrecs,rest) = partition predicate binds
         -- Group the gstorables by nestedness
         (grouped_binds, m_err_group) = groupBindsBy methodType type_hierarchy nonrecs
 

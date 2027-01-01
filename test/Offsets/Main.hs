@@ -13,7 +13,7 @@ import Data.Word
 import External (External(..), ExternalBox(..), ImportedField(..), NestedExternal(..))
 import Foreign.Marshal.Alloc (allocaBytesAligned)
 import Foreign.Marshal.Utils (fillBytes)
-import Foreign.Ptr (Ptr)
+import Foreign.Ptr (Ptr, plusPtr)
 import Foreign.Storable.Generic (GStorable (..), Storable (..))
 import Foreign.Storable.Generic.Tools (calcAlignment, calcOffsets)
 import Fallback (Late(..))
@@ -179,7 +179,19 @@ instance Storable Counted where
     modifyIORef' accesses (+1)
     pokeByteOff p off x
 
-data Tracked = Tracked Byte Counted deriving (Eq, Show, Generic)
+-- A field can implement a nonzero offset by rebasing its pointer.
+-- Its recursive methods must be in scope while optimising Tracked.
+newtype Rebased = Rebased Word8 deriving (Eq, Show)
+
+instance GStorable Rebased where
+  gsizeOf _ = 1
+  galignment _ = 1
+  gpeekByteOff p 0 = Rebased <$> peekByteOff p 0
+  gpeekByteOff p off = gpeekByteOff (p `plusPtr` off) 0
+  gpokeByteOff p 0 (Rebased x) = pokeByteOff p 0 x
+  gpokeByteOff p off x = gpokeByteOff (p `plusPtr` off) 0 x
+
+data Tracked = Tracked Byte Counted Rebased deriving (Eq, Show, Generic)
 instance GStorable Tracked
 
 data Pair a = Pair a Word8 deriving (Eq, Show, Generic)
@@ -205,9 +217,10 @@ checkSmall = do
       fillBytes p 0x5a 8
       gpokeByteOff p 1 x
       expect x =<< gpeekByteOff p 1
-    let tracked = Tracked (Byte 70) (Counted 51)
+    let tracked = Tracked (Byte 70) (Counted 51) (Rebased 97)
     gpokeByteOff p 2 tracked
     expect (51 :: Word8) =<< peekByteOff p 3
+    expect (97 :: Word8) =<< peekByteOff p 4
     expect 1 =<< readIORef accesses
     expect tracked =<< gpeekByteOff p 2
     expect 2 =<< readIORef accesses
