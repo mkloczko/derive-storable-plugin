@@ -422,16 +422,21 @@ offsetList scope e
     | Just (IntList _ list) <- lookupScope scope (untick e) = list
     | otherwise = e
 
-isConsList :: CoreExpr -> Bool
-isConsList e = case collectArgsTicks (const True) e of
-    (Var f, _, _) -> f == dataConWorkId consDataCon
+-- A partial application of (!!) can end in the list itself. An
+-- oversaturated one can apply a selected reader to a pointer and an
+-- Int offset. Locate the first list argument after the optional stack.
+listArgument :: CoreExpr -> Bool
+listArgument (Type _) = False
+listArgument (Coercion _) = False
+listArgument e = case splitTyConApp_maybe (exprType e) of
+    Just (tc, [_]) -> tc == listTyCon
     _ -> False
 
 -- See Note [Offset substitution]. replaceIds brings a floated loop back
 -- into the expression as a local recursive binding.
 indexer :: CoreExpr -> Maybe Id
 indexer f = case collectArgs (stripTicksE (not . tickishCounts) f) of
-    (Var i, _) | isIndexer i -> Just i
+    (Var i, args) | isIndexer i, not (any listArgument args) -> Just i
     (Let (Rec [(loop, body)]) (Var result), [])
         | loop == result
         , Lam xs (Lam ix (Case (Var arg) _ _ alts)) <- body
@@ -500,8 +505,7 @@ lookupParts scope e = do
         App fun ix
             | App f offsets <- untick fun
             , Just i <- indexer (wrap f)
-            -- A partial application of (!!) can end in the list itself.
-            , returns intTyCon ix || returns intPrimTyCon ix
+            , listArgument offsets
             , let list = offsetList scope offsets
             -> Just (i, list, ix, wrap . App (App f list))
         _ -> Nothing
@@ -529,11 +533,11 @@ indexOperand scope = operand
 indexInputs :: [OffsetScope] -> CoreExpr -> VarSet
 indexInputs scope = collect
   where
-    -- Visit the same list cells as the rewriter. A nested index can
+    -- Visit the same list argument as the rewriter. A nested index can
     -- have an argument unboxed outside its own lookup.
     collect e
         | Just (_, list, ix, _) <- lookupParts scope e
-        = if isConsList list then exprFreeVars ix `unionVarSet` collect list else exprFreeVars ix
+        = if isOffsets list then exprFreeVars ix else exprFreeVars ix `unionVarSet` collect list
     collect (App a b) = collect a `unionVarSet` collect b
     collect (Cast e _) = collect e
     collect (Tick _ e) = collect e
@@ -637,8 +641,8 @@ rewriteOffsets expand visitHelper changed initial root = go initial root
         | Just parts@(_, list, _, _) <- lookupParts scope (expand e) =
             case offsetLookup scope parts of
                 Just (i, call) -> foldInt e i call boxedInt
-                Nothing | isConsList list -> visitList scope e
-                Nothing -> pure e
+                Nothing | isOffsets (stripTicksTopE (const True) list) -> pure e
+                        | otherwise -> visitList scope e
     go scope e@(App a b)
         | Just (i, call, result) <- payloadLayout (expand e) = foldInt e i call result
         | otherwise = App <$> go scope a <*> go scope b

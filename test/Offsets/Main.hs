@@ -133,7 +133,10 @@ instance GStorable Guarded where
               | off == 4 = customWalk offsets 1
               | off == 5 = fallbackWalk offsets 2
               | otherwise = validDelta (off - 6)
-    in Guarded <$> peekByteOff p (off + delta)
+        -- The byte offset follows the index and the pointer.
+        readers = [\_ _ -> return (Guarded 0), \q i -> Guarded <$> peekByteOff q i]
+        tag = calcAlignment [runtimeIndex 2] - 1
+    in (readers !! tag) p (off + delta)
   gpokeByteOff p off (Guarded x) = pokeByteOff p (off + 1) x
 
 -- A dynamic tag selects two static offsets and one dynamic offset.
@@ -154,7 +157,7 @@ instance GStorable Selected where
         -- Keep the index inside a list element lazy too.
         ix = calcAlignment [runtimeIndex 2] - fromIntegral tag
         other = reverse (calcOffsets [(2, 1), (2, 1), (2, 1), (1, 1)]) !! ix
-        field = [small, wide, other] !! fromIntegral tag
+        field = reverse [other, wide, small] !! fromIntegral tag
     Selected tag <$> peekByteOff p (off + field)
   gpokeByteOff _ _ (Selected tag _) | tag > 2 = fail "invalid tag"
   gpokeByteOff p off (Selected tag x) = do
