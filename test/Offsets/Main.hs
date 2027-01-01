@@ -126,6 +126,22 @@ instance GStorable Guarded where
     in Guarded <$> peekByteOff p (off + delta)
   gpokeByteOff p off (Guarded x) = pokeByteOff p (off + 1) x
 
+-- The tag is dynamic, but both candidate field offsets are static.
+data Selected = Selected Word8 Word8 deriving (Eq, Show)
+
+instance GStorable Selected where
+  gsizeOf _ = 5
+  galignment _ = 1
+  gpeekByteOff p off = do
+    tag <- peekByteOff p off
+    let small = calcOffsets [(staticSize + 1, 1), (1, 1)] !! 1
+        wide  = calcOffsets [(staticSize + 3, 1), (1, 1)] !! 1
+        field = [small, wide] !! fromIntegral tag
+    Selected tag <$> peekByteOff p (off + field)
+  gpokeByteOff p off (Selected tag x) = do
+    pokeByteOff p off tag
+    pokeByteOff p (off + if tag == 0 then 2 else 4) x
+
 -- A polymorphic dictionary and its concrete specialisation coexist.
 -- The static layout must disappear from the specialised methods.
 newtype Byte = Byte Word8 deriving (Eq, Show)
@@ -176,6 +192,10 @@ checkIdentity = checkRoundTrip :: Ptr IdentityPair -> Int -> (Int, Int) -> Ident
 checkSmall :: IO ()
 checkSmall = do
   allocaBytesAligned 8 4 $ \p -> do
+    forM_ [Selected 0 51, Selected 1 73] $ \x -> do
+      fillBytes p 0x5a 8
+      gpokeByteOff p 2 x
+      expect x =<< gpeekByteOff p 2
     let tracked = Tracked (Byte 70) (Counted 51)
     gpokeByteOff p 2 tracked
     expect (51 :: Word8) =<< peekByteOff p 3

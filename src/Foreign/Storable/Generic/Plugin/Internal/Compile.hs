@@ -422,6 +422,11 @@ offsetList scope e
     | Just (IntList _ list) <- lookupScope scope (untick e) = list
     | otherwise = e
 
+isConsList :: CoreExpr -> Bool
+isConsList e = case collectArgsTicks (const True) e of
+    (Var f, _, _) -> f == dataConWorkId consDataCon
+    _ -> False
+
 -- See Note [Offset substitution]. replaceIds brings a floated loop back
 -- into the expression as a local recursive binding.
 indexer :: CoreExpr -> Maybe Id
@@ -523,7 +528,8 @@ indexInputs :: [OffsetScope] -> CoreExpr -> VarSet
 indexInputs scope = collect
   where
     collect e
-        | Just (_, list, ix, _) <- lookupParts scope e, isOffsets list = exprFreeVars ix
+        | Just (_, list, ix, _) <- lookupParts scope e
+        , isOffsets list || isConsList list = exprFreeVars ix
     collect (App a b) = collect a `unionVarSet` collect b
     collect (Cast e _) = collect e
     collect (Tick _ e) = collect e
@@ -624,9 +630,10 @@ rewriteOffsets expand visitHelper changed initial root = go initial root
         when (isLocalId i) (visitHelper i)
         pure (fromMaybe e (inScopeAll initial e))
     go scope e
-        | Just parts <- lookupParts scope (expand e) =
+        | Just parts@(_, list, _, _) <- lookupParts scope (expand e) =
             case offsetLookup scope parts of
                 Just (i, call) -> foldInt e i call boxedInt
+                Nothing | isConsList list -> visitList scope e
                 Nothing -> pure e
     go scope e@(App a b)
         | Just (i, call, result) <- payloadLayout (expand e) = foldInt e i call result
@@ -672,6 +679,17 @@ rewriteOffsets expand visitHelper changed initial root = go initial root
     go _ e = pure e
 
     isInput i = i `elemVarSet` inputs
+
+    -- A dynamic tag can select between static offsets. Visit just the
+    -- original list argument, leaving the index and its ticks untouched.
+    visitList scope (Let b e) = Let b <$> visitList scope e
+    visitList scope (Tick t e) = Tick t <$> visitList scope e
+    visitList scope (App fun ix) = (`App` ix) <$> arg fun
+      where
+        arg (Tick t e) = Tick t <$> arg e
+        arg (App f xs) = App f <$> go scope xs
+        arg e = pure e
+    visitList _ e = pure e
 
     -- An index in an untaken branch may be out of bounds. A failed
     -- projection must stay lazy, without losing other successful folds.
