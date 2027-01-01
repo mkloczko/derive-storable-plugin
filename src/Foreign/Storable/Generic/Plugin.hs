@@ -72,6 +72,9 @@ orderingPass :: Flags -> IORef [[Type]] -> CoreToDo
 orderingPass flags io_ref = CoreDoPluginPass "GStorable - type ordering"
                                 (groupTypes flags io_ref)
 
+canDefer :: InlinePragma -> Bool
+canDefer pragma = isDefaultInlinePragma pragma || isInlinePragma pragma || isInlinablePragma pragma
+
 -- Save the original inlining pragma and export status of each method.
 type DeferredMethods = VarEnv (InlinePragma, Bool)
 
@@ -93,7 +96,7 @@ substitutionPass flags order deferred = CoreDoPluginPass "GStorable - substituti
             , NeverActive <- inlinePragmaActivation (idInlinePragma i)
             , let enabled = setInlineActivation i AlwaysActive
             , let pragma = idInlinePragma enabled
-            , isDefaultInlinePragma pragma || isInlinePragma pragma = enabled
+            , canDefer pragma = enabled
             | otherwise = i
     return (mapTopBinders restore result)
 
@@ -277,7 +280,7 @@ deferInlining deferred guts = do
     return (mapTopBinders (delay . clearProvisionalLoopBreaker) guts)
   where
     eligible i = isGStorableMethodId i
-              && (isDefaultInlinePragma pragma || isInlinePragma pragma)
+              && canDefer pragma
               && isAlwaysActive (inlinePragmaActivation pragma)
               && isJust (getConcreteGStorableType (varType i))
       where

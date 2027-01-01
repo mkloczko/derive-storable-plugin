@@ -9,6 +9,7 @@ import Data.Functor.Identity (Identity(..))
 import Data.Word
 import Foreign.Ptr (Ptr)
 import Foreign.Storable.Generic
+import qualified Foreign.Storable.Generic as G
 import Foreign.Storable.Generic.Tools (calcOffsets)
 import GHC.Generics (Generic)
 import System.Environment (lookupEnv)
@@ -49,6 +50,14 @@ instance GStorable Padded where
   gpokeByteOff p off (Padded x) =
     let padding = gsizeOf (Padded 0) - 1
     in pokeByteOff p (off + calcOffsets [(staticLayout padding, 1), (1, 1)] !! 1) x
+
+-- This method has the same occurrence name as a GStorable method.
+-- Its result depends on the value and must remain a runtime call.
+class Other a where
+  galignment :: a -> Int
+
+instance Other Padded where
+  galignment (Padded x) = fromIntegral x
 
 data Inner = Inner Word8 Field Word16 deriving (Eq, Show, Generic, GStorable)
 data Outer = Outer Word16 Inner Word32 deriving (Eq, Show, Generic, GStorable)
@@ -97,7 +106,7 @@ data Choice = A Word16 | B Field | C Word8 | D Word16 | E Word8
 {-# NOINLINE localRoundTrip #-}
 localRoundTrip :: Ptr a -> Int -> Outer -> IO Outer
 localRoundTrip p off value = do
-  when (gsizeOf value /= 20 || galignment value /= 4) (fail "local layout")
+  when (gsizeOf value /= 20 || G.galignment value /= 4) (fail "local layout")
   gpokeByteOff p off value
   gpeekByteOff p off
 

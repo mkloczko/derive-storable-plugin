@@ -20,7 +20,8 @@ import Fallback (Late(..))
 import GHC.Exts (inline)
 import GHC.Generics (Generic)
 import GHC.TypeLits (Nat)
-import Layout
+import Layout hiding (galignment)
+import qualified Layout
 import Specialised
 import System.Environment (lookupEnv, setEnv)
 import System.IO.Unsafe (unsafePerformIO)
@@ -217,6 +218,19 @@ instance GStorable Rebased where
   gpokeByteOff p 0 (Rebased x) = pokeByteOff p 0 x
   gpokeByteOff p off x = gpokeByteOff (p `plusPtr` off) 0 x
 
+-- These methods have no enclosing record to trigger a visit.
+newtype Standalone = Standalone Word8 deriving (Eq, Show)
+
+instance GStorable Standalone where
+  {-# INLINABLE gsizeOf #-}
+  gsizeOf _ = staticSize + 1
+  {-# INLINABLE galignment #-}
+  galignment _ = staticSize
+  gpeekByteOff p 0 = Standalone <$> peekByteOff p (calcOffsets [(staticSize, 1), (1, 1)] !! 1)
+  gpeekByteOff p off = gpeekByteOff (p `plusPtr` off) 0
+  gpokeByteOff p 0 (Standalone x) = pokeByteOff p (calcOffsets [(staticSize, 1), (1, 1)] !! 1) x
+  gpokeByteOff p off x = gpokeByteOff (p `plusPtr` off) 0 x
+
 data Tracked = Tracked Byte Counted Rebased deriving (Eq, Show, Generic)
 instance GStorable Tracked
 
@@ -250,6 +264,8 @@ checkSmall = do
       fillBytes p 0x5a 8
       gpokeByteOff p 1 x
       expect x =<< gpeekByteOff p 1
+    checkRoundTrip p 2 (2, 1) (Standalone 38)
+    expect (38 :: Word8) =<< peekByteOff p 3
     let tracked = Tracked (Byte 70) (Counted 51) (Rebased 97)
     gpokeByteOff p 2 tracked
     expect (51 :: Word8) =<< peekByteOff p 3
@@ -292,6 +308,7 @@ checkSmall = do
     expect (0x5a :: Word8) =<< peekByteOff p off
     expect (71 :: Word8) =<< peekByteOff p (off + 1)
     expect (Padded 71) =<< peekByteOff p off
+    expect 71 (Layout.galignment (Padded 71))
     expect (Padded 89) =<< localPadded p off (Padded 89)
     expect (89 :: Word8) =<< peekByteOff p (off + 1)
 

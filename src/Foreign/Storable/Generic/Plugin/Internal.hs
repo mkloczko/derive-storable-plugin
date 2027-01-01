@@ -21,7 +21,7 @@ where
 import Prelude hiding ((<>))
 
 #if MIN_VERSION_GLASGOW_HASKELL(9,0,1,0)
-import GHC.Plugins (mkVarEnv, lookupVarEnv, noFreeVarsOfType, stripTicksTopE)
+import GHC.Plugins (mkVarEnv, lookupVarEnv, noFreeVarsOfType, stripTicksTopE, flattenBinds)
 import GHC.Core          (Bind(..),Expr(..), CoreExpr, CoreBind, CoreProgram, Alt, collectArgs)
 import GHC.Types.Literal (Literal(..))
 import GHC.Types.Id      (isLocalId, isGlobalId,Id, modifyInlinePragma, setInlinePragma, idInfo)
@@ -66,7 +66,7 @@ import GHC.Utils.Outputable
      punctuate, fsep)
 import GHC.Core.Opt.Monad (putMsg, putMsgS)
 #elif MIN_VERSION_GLASGOW_HASKELL(8,2,1,0)
-import GhcPlugins (mkVarEnv, lookupVarEnv, noFreeVarsOfType, stripTicksTopE)
+import GhcPlugins (mkVarEnv, lookupVarEnv, noFreeVarsOfType, stripTicksTopE, flattenBinds)
 import CoreSyn (Bind(..),Expr(..), CoreExpr, CoreBind, CoreProgram, Alt, collectArgs)
 import Literal (Literal(..))
 import Id  (isLocalId, isGlobalId,Id, modifyInlinePragma, setInlinePragma, idInfo)
@@ -99,7 +99,6 @@ import CoreMonad (putMsg, putMsgS)
 
 
 
-import Control.Applicative ((<|>))
 import Data.List
 import Data.Maybe
 import Data.Either
@@ -217,22 +216,19 @@ gstorableSubstitution :: Flags          -- ^ Verbosity and ToCrash options.
 gstorableSubstitution flags type_order_ref guts = do
     type_hierarchy <- liftIO $ readIORef type_order_ref
     let binds  = mg_binds guts
-        -- A dictionary can contain (worker `cast` co) directly, without
-        -- a separate IO-valued method binding. The worker takes State#
-        -- and returns an unboxed tuple. Use the dictionary's instance
-        -- type instead of decoding this representation of IO.
-        castMethods =
-            [ (worker, t)
-            | NonRec dict rhs <- binds
-            , Just (cls, [t]) <- [splitTyConApp_maybe (varType dict)]
-            , isGStorableInstTyCon cls, noFreeVarsOfType t
-            , arg <- snd (collectArgs (untick rhs))
-            , Cast body _ <- [untick arg]
-            , Var worker <- [untick body]
-            , isPeekId worker || isPokeId worker || isSpecPeekId worker || isSpecPokeId worker
-            ]
+        -- Use the actual dictionary fields. GHC gives a method from
+        -- another class with the same spelling the same occurrence name.
+        -- A worker cast directly to IO also gets its type from this slot.
+        members = mkVarEnv
+            [(i, t) | (dict, rhs) <- flattenBinds binds
+                    , Just t <- [getGStorableInstType (varType dict)]
+                    , noFreeVarsOfType t
+                    , arg <- snd (collectArgs (untick rhs))
+                    , Var i <- [uncast (untick arg)]]
+        uncast (Cast e _) = uncast (untick e)
+        uncast e = e
         untick = stripTicksTopE (const True)
-        methodType i = lookup i castMethods <|> getConcreteGStorableType (varType i)
+        methodType = lookupVarEnv members
 
         -- GHC can float a worker for the imported type out of a newtype
         -- cast after ordering. Leave it among the helpers for replaceIds
@@ -248,7 +244,8 @@ gstorableSubstitution flags type_order_ref guts = do
 
     foundBinds_info flags methodType $ concatMap getIdsBind $ concat grouped_binds
     grouping_errors flags m_err_group
-    compiled <- compileGroups flags grouped_binds rest
+    let recursive = [i | Rec pairs <- rest, (i, _) <- pairs, candidate i]
+    compiled <- compileGroupsWithRoots recursive flags grouped_binds rest
 
     -- Keep GHC's top-level scope intact. A method that could not be
     -- simplified can still refer to local helpers defined before it.

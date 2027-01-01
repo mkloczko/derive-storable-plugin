@@ -36,6 +36,7 @@ module Foreign.Storable.Generic.Plugin.Internal.Compile
     , lintBind
     , replaceIdsBind
     , compileGroups
+    , compileGroupsWithRoots
     )
 
 where
@@ -871,10 +872,16 @@ compileGroups :: Flags            -- ^ Error handling.
               -> [[CoreBind]]     -- ^ Ordered gstorable bindings.
               -> [CoreBind]       -- ^ Non-gstorable bindings, used for replacing ids.
               -> CoreM [CoreBind] -- ^ The compiled (or not) bindings.
-compileGroups flags groups rest = do
+compileGroups = compileGroupsWithRoots []
+
+-- Recursive methods stay in their original groups. Visit their workers
+-- in place even when no enclosing record uses the instance.
+compileGroupsWithRoots :: [Id] -> Flags -> [[CoreBind]] -> [CoreBind] -> CoreM [CoreBind]
+compileGroupsWithRoots roots flags groups rest = do
     compileGroups_error flags 0 (map CompilationNotSupported recursive)
     edits <- liftIO $ newIORef (emptyVarSet, emptyVarSet, [])
     compiled <- go edits 0 [] recursive prepared
+    mapM_ (visit edits compiled) (filter isOffsetMethod roots)
     (_, _, results) <- liftIO $ readIORef edits
     compileGroups_error flags 0 (lefts results)
     return (compiled ++ rights results)

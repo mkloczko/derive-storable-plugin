@@ -42,6 +42,7 @@ module Foreign.Storable.Generic.Plugin.Internal.Types
 
 
 #if MIN_VERSION_GLASGOW_HASKELL(9,0,1,0)
+import GHC.Plugins (moduleName, moduleNameString, nameModule_maybe)
 import GHC.Core          (Bind(..),Expr(..), CoreExpr, CoreBind, CoreProgram, Alt)
 import GHC.Types.Literal (Literal(..))
 import GHC.Types.Id      (isLocalId, isGlobalId,Id)
@@ -78,6 +79,7 @@ import GHC.Core.Make       (mkWildValBinder)
 import GHC.Utils.Outputable (cat, ppr, SDoc, showSDocUnsafe)
 import GHC.Core.Opt.Monad (putMsg, putMsgS)
 #elif MIN_VERSION_GLASGOW_HASKELL(8,2,1,0)
+import GhcPlugins (moduleName, moduleNameString, nameModule_maybe)
 import CoreSyn (Bind(..),Expr(..), CoreExpr, CoreBind, CoreProgram, Alt)
 import Literal (Literal(..))
 import Id  (isLocalId, isGlobalId,Id)
@@ -198,9 +200,14 @@ isStateRealWorld :: Type -> Bool
 isStateRealWorld t@(TyConApp st [rl]) = isStatePrimType t && isRealWorldType rl
 isStateRealWorld _ = False
 
--- | Check whether the type constuctor is a GStorable
+-- | Check the defining module too. Other classes can use the same name.
 isGStorableInstTyCon :: TyCon -> Bool
-isGStorableInstTyCon tc = getOccName (tyConName tc) == mkOccName N.tcClsName "GStorable"
+isGStorableInstTyCon tc =
+    getOccName name == mkOccName N.tcClsName "GStorable" &&
+    fmap (moduleNameString . moduleName) (nameModule_maybe name) ==
+        Just "Foreign.Storable.Generic.Internal"
+  where
+    name = tyConName tc
 
 -- | Does a type represent a constraint?
 hasConstraintKind :: Type -> Bool
