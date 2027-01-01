@@ -25,8 +25,11 @@
   loops under debug annotations and in join points.
 * Handle nested field counts in wide records on GHC 8.2 and 8.4. Keep
   custom list traversals and opaque indices lazy under coverage builds.
-  Match literal and function type arguments, and help GHC 9.14 match
-  specialised dictionaries constructed independently at the call site.
+  Match literal and function type arguments. Help GHC 9.14 match
+  specialisations that depend on other specialisations or on literal
+  `KnownNat` dictionaries.
+* Use the instance dictionary to distinguish `GStorable` methods from
+  identically named methods of other classes.
 * Fold layouts for newtypes deriving `GStorable` and for records containing
   them. Handle local methods and imported `INLINE` methods, including those
   grouped recursively when GHC specialises a caller. Follow imported
