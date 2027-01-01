@@ -1,7 +1,8 @@
 {-# LANGUAGE DeriveAnyClass, DeriveGeneric #-}
+{-# LANGUAGE DerivingStrategies, GeneralizedNewtypeDeriving #-}
 -- Compile these records without the plugin. The instances in Main
 -- must simplify the imported methods themselves.
-module External (External(..), ImportedField(..), NestedExternal(..)) where
+module External (External(..), ExternalBox(..), ImportedField(..), NestedExternal(..)) where
 
 import Data.Word
 import Foreign.Storable.Generic
@@ -23,6 +24,10 @@ instance Storable ImportedField where
   pokeByteOff p off (ImportedField x) = pokeByteOff p off x
 
 data External = External ImportedField Word8 deriving (Eq, Show, Generic, GStorable)
+
+newtype ExternalBox = ExternalBox External
+  deriving stock (Eq, Show)
+  deriving newtype GStorable
 
 -- The imported methods for this record also refer to the layout of External.
 data NestedExternal = NestedExternal Word8 External Word16

@@ -10,7 +10,7 @@ import Control.Monad (forM_, unless)
 import Data.Functor.Identity (Identity(..))
 import Data.IORef
 import Data.Word
-import External (External(..), ImportedField(..), NestedExternal(..))
+import External (External(..), ExternalBox(..), ImportedField(..), NestedExternal(..))
 import Foreign.Marshal.Alloc (allocaBytesAligned)
 import Foreign.Marshal.Utils (fillBytes)
 import Foreign.Ptr (Ptr)
@@ -42,14 +42,16 @@ newtype ImportedInner = ImportedInner NewInner
   deriving stock (Eq, Show)
   deriving newtype GStorable
 
-data Chain = Chain ImportedInner Word16 deriving (Eq, Show, Generic)
+-- Under -fhpc the direct field can refer to a generated alias of a
+-- constant (NewInner) or an INLINE method (ExternalBox below).
+data Chain = Chain ImportedInner NewInner deriving (Eq, Show, Generic)
 instance GStorable Chain
 
 data WithImported = WithImported Word8 Imported Word8 deriving (Eq, Show, Generic)
 instance GStorable WithImported
 
 -- A local generic method can refer to the same nested layout directly.
-data WithExternal = WithExternal NestedExternal Word8 deriving (Eq, Show, Generic)
+data WithExternal = WithExternal NestedExternal ExternalBox deriving (Eq, Show, Generic)
 instance GStorable WithExternal
 
 -- Specialising a polymorphic caller in this module can put Imported's
@@ -269,9 +271,11 @@ checkLocal =
     expect record =<< peekByteOff p off
 
     fillBytes p 0x5a 32
-    checkRoundTrip p off (16, 4) (Chain (ImportedInner inner) 0x6789)
+    let second = NewInner (Inner 3 (Field 37) 0x6789)
+    checkRoundTrip p off (24, 4) (Chain (ImportedInner inner) second)
     expect (23 :: Word32) =<< peekByteOff p (off + 4)
-    expect (0x6789 :: Word16) =<< peekByteOff p (off + 12)
+    expect (37 :: Word32) =<< peekByteOff p (off + 16)
+    expect (0x6789 :: Word16) =<< peekByteOff p (off + 20)
 
     expect 20 (sizeOf value)
     expect 4 (alignment value)
@@ -324,8 +328,10 @@ checkImports =
     expect (6 :: Word8) =<< peekByteOff p (off + 8)
     expect (0x7654 :: Word16) =<< peekByteOff p (off + 12)
     fillBytes p 0x5a 32
-    checkRoundTrip p off (20, 4) (WithExternal nested 47)
-    expect (47 :: Word8) =<< peekByteOff p (off + 16)
+    let boxed = ExternalBox (External (ImportedField 0x4321) 47)
+    checkRoundTrip p off (24, 4) (WithExternal nested boxed)
+    expect (0x4321 :: Word32) =<< peekByteOff p (off + 16)
+    expect (47 :: Word8) =<< peekByteOff p (off + 20)
 
 main :: IO ()
 main = do

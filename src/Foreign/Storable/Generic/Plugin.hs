@@ -244,21 +244,25 @@ mapBindingRhs :: (Id -> CoreExpr -> CoreExpr) -> CoreBind -> CoreBind
 mapBindingRhs f (NonRec i rhs) = NonRec i (f i rhs)
 mapBindingRhs f (Rec pairs) = Rec [(i, f i rhs) | (i, rhs) <- pairs]
 
--- GHC can float a newtype's size and alignment into generated aliases
--- without the original INLINE pragma. Only unfold those aliases when
--- the interface gives us a constant, possibly shared between methods.
+-- Under -fhpc a newtype method can have a generated name and no
+-- INLINE pragma. Only follow such aliases to an approved INLINE
+-- method or a constant, preserving the newtype casts and ticks.
 importedMethod :: Id -> Maybe CoreExpr
-importedMethod f
-    | isGlobalId f
-    , isAlwaysActive (inlinePragmaActivation (idInlinePragma f))
-    , isInlinePragma (idInlinePragma f)
-    , CoreUnfolding{uf_tmpl = template} <- idUnfolding f = Just template
-    | otherwise = generated f >>= method
+importedMethod = follow emptyVarSet
   where
-    method (Tick t e) = Tick t <$> method e
-    method (Cast e co) = (`Cast` co) <$> method e
-    method (Lam x e) = Lam x <$> value e
-    method _ = Nothing
+    follow seen f
+        | f `elemVarSet` seen = Nothing
+        | isGlobalId f
+        , isAlwaysActive (inlinePragmaActivation (idInlinePragma f))
+        , isInlinePragma (idInlinePragma f)
+        , CoreUnfolding{uf_tmpl = template} <- idUnfolding f = Just template
+        | otherwise = generated f >>= method (extendVarSet seen f)
+    method seen (Tick t e) = Tick t <$> method seen e
+    method seen (Cast e co) = (`Cast` co) <$> method seen e
+    method seen (Var v)
+        | isGStorableInstId v || isSpecGStorableInstId v = follow seen v
+    method _ (Lam x e) = Lam x <$> value e
+    method _ _ = Nothing
     value (Tick t e) = Tick t <$> value e
     value (Var v) = generated v >>= literal
     value e = literal e
@@ -307,8 +311,11 @@ exposeLayouts seen = go
     go (Var f)
         | not (f `elemVarSet` seen)
         , isGStorableInstId f || isSpecGStorableInstId f
+        -- Also handle generated aliases of the read and write methods.
+        -- A counting tick on an alias can prevent GHC from inlining it.
         , let name = occNameString (getOccName f)
-        , "_$cgsizeOf" `isSuffixOf` name || "_$cgalignment" `isSuffixOf` name
+        , isDefaultInlinePragma (idInlinePragma f) ||
+          "_$cgsizeOf" `isSuffixOf` name || "_$cgalignment" `isSuffixOf` name
         , Just template <- importedMethod f
         = exposeLayouts (extendVarSet seen f) template
     go (App f x) = App (go f) (go x)
