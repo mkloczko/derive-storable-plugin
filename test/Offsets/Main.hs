@@ -35,6 +35,10 @@ newtype ImportedNested = ImportedNested NestedExternal
 data WithImported = WithImported Word8 Imported Word8 deriving (Eq, Show, Generic)
 instance GStorable WithImported
 
+-- A local generic method can refer to the same nested layout directly.
+data WithExternal = WithExternal NestedExternal Word8 deriving (Eq, Show, Generic)
+instance GStorable WithExternal
+
 -- Specialising a polymorphic caller in this module can put Imported's
 -- methods in a recursive group on GHC 9.4 and earlier.
 checkRoundTrip :: (Eq a, Show a, Storable a) => Ptr b -> Int -> (Int, Int) -> a -> IO ()
@@ -141,6 +145,13 @@ main = do
     expect (Padded 89) =<< localPadded p off (Padded 89)
     expect (89 :: Word8) =<< peekByteOff p (off + 1)
   allocaBytesAligned 32 4 $ \p -> forM_ [4, 8] $ \off -> do
+    let four = Four (Field 23) 0x4321 0x1234abcd 75
+    checkRoundTrip p off (16, 4) four
+    expect (23 :: Word32) =<< peekByteOff p off
+    expect (0x4321 :: Word16) =<< peekByteOff p (off + 4)
+    expect (0x1234abcd :: Word32) =<< peekByteOff p (off + 8)
+    expect (75 :: Word8) =<< peekByteOff p (off + 12)
+
     let value = Outer 42 (Inner 7 (Field 0x1234abcd) 9) 0xfedcba98
     expect value =<< localRoundTrip p off value
     let wrapped = Wrapped (Identity (Inner 7 (Field 23) 9)) 43
@@ -185,13 +196,15 @@ main = do
     expect (8 :: Word8) =<< peekByteOff p (off + 12)
     expect (0x5a :: Word8) =<< peekByteOff p (off + 16)
 
-    let nested = ImportedNested (NestedExternal 2 external 0x7654)
+    let nested = NestedExternal 2 external 0x7654
     fillBytes p 0x5a 32
-    checkRoundTrip p off (16, 4) nested
+    checkRoundTrip p off (16, 4) (ImportedNested nested)
     expect (2 :: Word8) =<< peekByteOff p off
     expect (0x1234 :: Word32) =<< peekByteOff p (off + 4)
     expect (6 :: Word8) =<< peekByteOff p (off + 8)
     expect (0x7654 :: Word16) =<< peekByteOff p (off + 12)
+    checkRoundTrip p off (20, 4) (WithExternal nested 47)
+    expect (47 :: Word8) =<< peekByteOff p (off + 16)
 
     expect 20 (sizeOf value)
     expect 4 (alignment value)

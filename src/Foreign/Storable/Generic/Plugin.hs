@@ -216,21 +216,30 @@ importedInline f
     , CoreUnfolding{uf_tmpl = template} <- idUnfolding f = Just template
     | otherwise = Nothing
 
--- A newtype method can be an imported method under a cast. GHC can
--- also float the alias out of the cast, e.g. under coverage ticks.
--- Expose the unconditional INLINE unfolding after specialisation so
--- the simplifier can reveal the layout calculations before substitution.
-exposeImportedMethod :: Id -> CoreExpr -> CoreExpr
-exposeImportedMethod i rhs
-    | isGStorableMethodId i
-    , isJust (getConcreteGStorableType (varType i))
-    = go rhs
-    | otherwise = rhs
+-- A newtype can alias an imported method under a cast. The simplifier
+-- can also float the body of a local method into a State# worker. Prepare
+-- that worker even though its type no longer mentions the IO constructor.
+exposeImportedMethods :: CoreProgram -> CoreProgram
+exposeImportedMethods binds = map (mapBindingRhs expose) binds
   where
+    concrete i = isGStorableMethodId i && isJust (getConcreteGStorableType (varType i))
+    workers = mkVarSet [w | (i, rhs) <- flattenBinds binds, concrete i,
+                             Just w <- [alias rhs], isLocalId w, isGStorableMethodId w]
+
+    alias (Tick _ e) = alias e
+    alias (Cast e _) = alias e
+    alias (Var f) = Just f
+    alias _ = Nothing
+
+    expose i rhs
+        | concrete i = go rhs
+        | i `elemVarSet` workers = exposeLayouts emptyVarSet rhs
+        | otherwise = rhs
+
     go (Tick t e) = Tick t (go e)
     go (Cast e co) = Cast (go e) co
     go (Var f) | Just template <- importedInline f = exposeLayouts (unitVarSet f) template
-    go e = e
+    go e = exposeLayouts emptyVarSet e
 
 -- An imported record can itself contain a derived record. Older GHCs
 -- sometimes leave its size or alignment call inside the outer layout.
@@ -281,7 +290,7 @@ putPasses flags todos ph0 sp = do
             reportSkippedMethods flags guts
             exposeSpecialised guts >>= deferInlining deferred
         special = CoreDoPluginPass "GStorable - defer specialisations" $ \guts ->
-            deferInlining deferred guts {mg_binds = map (mapBindingRhs exposeImportedMethod) (mg_binds guts)}
+            deferInlining deferred guts {mg_binds = exposeImportedMethods (mg_binds guts)}
         new_todos = prepare : concat [before_spec, [special, ordering], before_ph0, [substitute], after_ph0]
     return new_todos
 
