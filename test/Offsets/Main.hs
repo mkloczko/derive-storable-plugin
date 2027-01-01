@@ -8,7 +8,7 @@ import Control.Exception (ErrorCall, try)
 import Control.Monad (forM_, unless)
 import Data.Functor.Identity (Identity(..))
 import Data.Word
-import External (External(..), ImportedField(..))
+import External (External(..), ImportedField(..), NestedExternal(..))
 import Foreign.Marshal.Alloc (allocaBytesAligned)
 import Foreign.Marshal.Utils (fillBytes)
 import Foreign.Ptr (Ptr)
@@ -25,6 +25,10 @@ expect want got = unless (want == got) (fail ("expected " ++ show want ++ ", got
 
 -- GHC can cast an imported method reference instead of a lambda.
 newtype Imported = Imported External
+  deriving stock (Eq, Show)
+  deriving newtype GStorable
+
+newtype ImportedNested = ImportedNested NestedExternal
   deriving stock (Eq, Show)
   deriving newtype GStorable
 
@@ -162,7 +166,8 @@ main = do
     expect (0xfedcba98 :: Word32) =<< peekByteOff p (off + 16)
     expect record =<< peekByteOff p off
 
-    let imported = Imported (External (ImportedField 0x1234) 6)
+    let external = External (ImportedField 0x1234) 6
+        imported = Imported external
     expect 8 (gsizeOf imported)
     expect 4 (galignment imported)
     gpokeByteOff p off imported
@@ -179,6 +184,14 @@ main = do
     expect (6 :: Word8) =<< peekByteOff p (off + 8)
     expect (8 :: Word8) =<< peekByteOff p (off + 12)
     expect (0x5a :: Word8) =<< peekByteOff p (off + 16)
+
+    let nested = ImportedNested (NestedExternal 2 external 0x7654)
+    fillBytes p 0x5a 32
+    checkRoundTrip p off (16, 4) nested
+    expect (2 :: Word8) =<< peekByteOff p off
+    expect (0x1234 :: Word32) =<< peekByteOff p (off + 4)
+    expect (6 :: Word8) =<< peekByteOff p (off + 8)
+    expect (0x7654 :: Word16) =<< peekByteOff p (off + 12)
 
     expect 20 (sizeOf value)
     expect 4 (alignment value)

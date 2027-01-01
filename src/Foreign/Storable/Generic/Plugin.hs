@@ -34,6 +34,9 @@ import CoreArity (etaExpand)
 #endif
 
 import Data.Maybe
+#if !MIN_VERSION_GLASGOW_HASKELL(8,6,0,0)
+import Data.Int (Int32)
+#endif
 
 import Foreign.Storable.Generic.Plugin.Internal
 import Data.IORef
@@ -43,7 +46,8 @@ import Control.Monad.IO.Class (liftIO)
 
 import Foreign.Storable.Generic.Plugin.Internal.Error
 import Foreign.Storable.Generic.Plugin.Internal.Predicates
-    (isGStorableMethodId, isSpecGStorableInstId, isSizeOfId, isAlignmentId, isPeekId, isPokeId)
+    (isGStorableMethodId, isGStorableInstId, isSpecGStorableInstId,
+     isSizeOfId, isAlignmentId, isPeekId, isPokeId)
 import Foreign.Storable.Generic.Plugin.Internal.Types (getConcreteGStorableType, getGStorableInstType)
 
 -- | The plugin itself.
@@ -200,13 +204,21 @@ deferInlining deferred guts = do
 
 -- On older GHCs, specialising a caller can put otherwise independent
 -- methods in one recursive group. Keep the group intact.
-exposeImportedMethods :: CoreBind -> CoreBind
-exposeImportedMethods (NonRec i rhs) = NonRec i (exposeImportedMethod i rhs)
-exposeImportedMethods (Rec pairs) = Rec [(i, exposeImportedMethod i rhs) | (i, rhs) <- pairs]
+mapBindingRhs :: (Id -> CoreExpr -> CoreExpr) -> CoreBind -> CoreBind
+mapBindingRhs f (NonRec i rhs) = NonRec i (f i rhs)
+mapBindingRhs f (Rec pairs) = Rec [(i, f i rhs) | (i, rhs) <- pairs]
+
+importedInline :: Id -> Maybe CoreExpr
+importedInline f
+    | isGlobalId f
+    , let pragma = idInlinePragma f
+    , isInlinePragma pragma, isAlwaysActive (inlinePragmaActivation pragma)
+    , CoreUnfolding{uf_tmpl = template} <- idUnfolding f = Just template
+    | otherwise = Nothing
 
 -- A newtype method can be an imported method under a cast. GHC can
 -- also float the alias out of the cast, e.g. under coverage ticks.
--- Expose one unconditional INLINE unfolding after specialisation so
+-- Expose the unconditional INLINE unfolding after specialisation so
 -- the simplifier can reveal the layout calculations before substitution.
 exposeImportedMethod :: Id -> CoreExpr -> CoreExpr
 exposeImportedMethod i rhs
@@ -217,12 +229,45 @@ exposeImportedMethod i rhs
   where
     go (Tick t e) = Tick t (go e)
     go (Cast e co) = Cast (go e) co
-    go (Var f)
-        | isGlobalId f
-        , let pragma = idInlinePragma f
-        , isInlinePragma pragma, isAlwaysActive (inlinePragmaActivation pragma)
-        , CoreUnfolding{uf_tmpl = template} <- idUnfolding f = template
+    go (Var f) | Just template <- importedInline f = exposeLayouts (unitVarSet f) template
     go e = e
+
+-- An imported record can itself contain a derived record. Older GHCs
+-- sometimes leave its size or alignment call inside the outer layout.
+-- Use the exported INLINE body so the evaluator does not need a dynamic
+-- object file for the defining module. Stop at a recursive reference.
+exposeLayouts :: VarSet -> CoreExpr -> CoreExpr
+exposeLayouts seen = go
+  where
+    go (Var f)
+        | not (f `elemVarSet` seen)
+        , isGStorableInstId f || isSpecGStorableInstId f
+        , let name = occNameString (getOccName f)
+        , "_$cgsizeOf" `isSuffixOf` name || "_$cgalignment" `isSuffixOf` name
+        , Just template <- importedInline f
+        = exposeLayouts (extendVarSet seen f) template
+    go (App f x) = App (go f) (go x)
+    go (Lam i body) = Lam i (go body)
+    go (Let b body) = Let (mapBindingRhs (const go) b) (go body)
+#if !MIN_VERSION_GLASGOW_HASKELL(8,6,0,0)
+    -- GHC 8.2 and 8.4 can pass a KnownNat field count to a join point
+    -- from each arm of a case on an Integer literal. Expose its small
+    -- constructor so the simplifier sees a single constant argument.
+    -- Only use counts that fit an Int# on both 32- and 64-bit targets.
+    go (Case (Lit (LitInteger n _)) b t alts)
+        | n >= 0, n <= toInteger (maxBound :: Int32)
+        , [con] <- [c | (DataAlt c, [_], _) <- alts, occNameString (getOccName c) == "S#"]
+        = Case (App (Var (dataConWorkId con)) (Lit (MachInt n))) b t (map visit alts)
+#endif
+    go (Case scrut b t alts) = Case (go scrut) b t (map visit alts)
+    go (Cast e co) = Cast (go e) co
+    go (Tick t e) = Tick t (go e)
+    go e = e
+#if MIN_VERSION_GLASGOW_HASKELL(9,2,0,0)
+    visit (Alt a xs rhs) = Alt a xs (go rhs)
+#else
+    visit (a, xs, rhs) = (a, xs, go rhs)
+#endif
 
 putPasses :: Flags -> [CoreToDo] -> Int -> Int -> CoreM [CoreToDo]
 putPasses flags todos ph0 sp = do
@@ -236,7 +281,7 @@ putPasses flags todos ph0 sp = do
             reportSkippedMethods flags guts
             exposeSpecialised guts >>= deferInlining deferred
         special = CoreDoPluginPass "GStorable - defer specialisations" $ \guts ->
-            deferInlining deferred guts {mg_binds = map exposeImportedMethods (mg_binds guts)}
+            deferInlining deferred guts {mg_binds = map (mapBindingRhs exposeImportedMethod) (mg_binds guts)}
         new_todos = prepare : concat [before_spec, [special, ordering], before_ph0, [substitute], after_ph0]
     return new_todos
 
