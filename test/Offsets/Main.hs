@@ -477,6 +477,10 @@ checkLocal =
     expect (0x5a5a5a5a :: Word32) =<< peekByteOff p (off + 20)
     expect value =<< peekByteOff p off
 #ifdef GSTORABLE_SUMTYPES
+    forM_ (zip [0..] [FirstByte 23, SecondByte 53]) $ \(tag, twin) -> do
+      pokeByteOff p off twin
+      expect (tag :: Word8) =<< peekByteOff p off
+      expect twin =<< peekByteOff p off
     let choices = [A 3, B (Field 0xabcdef01), C 7, D 76, E 42]
     forM_ (zip [0..] choices) $ \(tag, choice) -> do
       pokeByteOff p off choice

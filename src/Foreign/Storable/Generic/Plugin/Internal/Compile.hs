@@ -808,13 +808,12 @@ payloadLayout known e
 -- 8.4 can leave boxed field and constructor counts from KnownNat workers.
 safeIndexInput :: CoreExpr -> Bool
 #if !MIN_VERSION_GLASGOW_HASKELL(8,6,0,0)
--- A wide record can add field counts. A sum can compare a tag with
--- a constructor count before choosing a lookup.
+-- A wide record can combine several boxed counts before a lookup.
 safeIndexInput (Case arg _ _ [Alt (DataAlt box) [_] e])
     | box == intDataCon = safeIndexInput arg && safeIndexInput e
 safeIndexInput (Case arg _ _ [Alt DEFAULT [] e])
     | (Var f, _) <- collectArgs arg
-    , fromModule "Foreign.Storable.Generic.Tools.TypeFuns" ["$wnoFields", "$wsumArity"] f
+    , fromModule "Foreign.Storable.Generic.Tools.TypeFuns" ["$wnoFields"] f
     = safeIndexInput e
 #endif
 safeIndexInput e = safeIndex e
@@ -871,10 +870,15 @@ inlinedArity e@(Case (Lit (LitInteger n _)) _ _ _) =
         ids = getIdsExpr (stripTicksE countTick e)
         uses name = any (fromModule "GHC.Integer.Type" [name]) ids
     in n >= 0 && uses "wordToInteger" && uses "integerToInt"
-inlinedArity (Case arg _ _ [Alt DEFAULT [] e])
+-- A sum tag can guard two lookups whose indices become identical
+-- after expanding floated field counts. Recognise the boxed arity
+-- directly, independently of whether it is still an index input.
+inlinedArity (Case arg b _ [Alt DEFAULT [] e])
     | (Var f, _) <- collectArgs arg
     , fromModule "Foreign.Storable.Generic.Tools.TypeFuns" ["$wsumArity"] f
-    = inlinedArity e
+    = case e of
+        App (Var box) (Var v) -> box == dataConWorkId intDataCon && v == b
+        _ -> inlinedArity e
 #endif
 inlinedArity _ = False
 

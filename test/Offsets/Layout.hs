@@ -108,6 +108,11 @@ data WithNewtype = WithNewtype Word8 NewInner Field
   deriving (Eq, Show, Generic, GStorable)
 
 #ifdef GSTORABLE_SUMTYPES
+-- Both branches index a single byte. The constructor count is still
+-- constant when the two field counts simplify to the same value.
+data Twin = FirstByte Word8 | SecondByte Word8
+  deriving (Eq, Show, Generic, GStorable)
+
 -- Exercise both sides of the nested generic sum, including subtree counts.
 data Choice = A Word16 | B Field | C Word8 | D Word16 | E Word8
   deriving (Eq, Show, Generic, GStorable)
