@@ -884,7 +884,7 @@ compileGroups flags groups rest = do
 
     -- A helper may be used by several methods and by ordinary code.
     -- Mark it before descending so recursive calls keep their binders.
-    -- Only replace its unfolding if a fold succeeded.
+    -- Only refresh unfoldings for methods and helpers with edits.
     visit edits done i
         | Just rhs <- lookupVarEnv helpers i = do
             (seen, _) <- liftIO $ readIORef edits
@@ -894,7 +894,9 @@ compileGroups flags groups rest = do
                 rhs' <- rewriteOffsets (replaceIds done rest) (visit edits done)
                            (liftIO $ writeIORef changed True) [] rhs
                 update <- liftIO $ readIORef changed
-                when update $ do
+                -- A cast worker can still have the original INLINE
+                -- unfolding even if all lookups floated out of its RHS.
+                when (update || isOffsetMethod i) $ do
                     result <- lintInScope scope (NonRec i rhs) (replaceUnfoldingBind (NonRec i rhs'))
                     liftIO $ modifyIORef' edits (\(s, bs) -> (s, result : bs))
         | otherwise = return ()

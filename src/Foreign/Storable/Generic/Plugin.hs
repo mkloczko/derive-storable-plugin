@@ -74,7 +74,21 @@ substitutionPass :: Flags -> IORef [[Type]] -> IORef (VarEnv InlinePragma) -> Co
 substitutionPass flags order deferred = CoreDoPluginPass "GStorable - substitution" $ \guts -> do
     result <- gstorableSubstitution flags order guts
     methods <- liftIO $ readIORef deferred
-    let restore i = maybe i (setInlinePragma i) (lookupVarEnv methods i)
+    -- The simplifier can move a deferred body to a fresh State#
+    -- worker, leaving the original method as a cast. The worker
+    -- inherits NeverActive but has no entry in the saved environment.
+    let workers = mkVarSet [w | (i, rhs) <- flattenBinds (mg_binds result)
+                              , isJust (lookupVarEnv methods i)
+                              , Just w <- [methodAlias rhs], isLocalId w
+                              , getOccName i == getOccName w]
+        restore i
+            | Just pragma <- lookupVarEnv methods i = setInlinePragma i pragma
+            | i `elemVarSet` workers
+            , NeverActive <- inlinePragmaActivation (idInlinePragma i)
+            , let enabled = setInlineActivation i AlwaysActive
+            , let pragma = idInlinePragma enabled
+            , isDefaultInlinePragma pragma || isInlinePragma pragma = enabled
+            | otherwise = i
     return (mapTopBinders restore result)
 
 -- | Checks whether the core pass is a simplifier phase 0.
@@ -276,6 +290,12 @@ importedMethod = follow emptyVarSet
         , CoreUnfolding{uf_tmpl = rhs} <- idUnfolding v = Just rhs
         | otherwise = Nothing
 
+methodAlias :: CoreExpr -> Maybe Id
+methodAlias (Tick _ e) = methodAlias e
+methodAlias (Cast e _) = methodAlias e
+methodAlias (Var f) = Just f
+methodAlias _ = Nothing
+
 -- A newtype can alias an imported method under a cast. The simplifier
 -- can also float the body of a local method into a State# worker. Prepare
 -- that worker even though its type no longer mentions the IO constructor.
@@ -284,12 +304,7 @@ exposeImportedMethods binds = map (mapBindingRhs expose) binds
   where
     concrete i = isGStorableMethodId i && isJust (getConcreteGStorableType (varType i))
     workers = mkVarSet [w | (i, rhs) <- flattenBinds binds, concrete i,
-                             Just w <- [alias rhs], isLocalId w, isGStorableMethodId w]
-
-    alias (Tick _ e) = alias e
-    alias (Cast e _) = alias e
-    alias (Var f) = Just f
-    alias _ = Nothing
+                             Just w <- [methodAlias rhs], isLocalId w, isGStorableMethodId w]
 
     expose i rhs
         | concrete i = go rhs
