@@ -57,6 +57,18 @@ data Outer = Outer Word16 Inner Word32 deriving (Eq, Show, Generic, GStorable)
 -- the worker for each method. The first field detects a missed fold.
 data Four = Four Field Word16 Word32 Word8 deriving (Eq, Show, Generic, GStorable)
 
+-- GHC can replace a method binder with an exported alias of the same
+-- type. Keep all four aliases free of arguments to exercise that path.
+fourSize, fourAlignment :: Four -> Int
+fourSize = sizeOf
+fourAlignment = alignment
+
+readFour :: Ptr a -> Int -> IO Four
+readFour = peekByteOff
+
+writeFour :: Ptr a -> Int -> Four -> IO ()
+writeFour = pokeByteOff
+
 -- Sixteen fields give older GHCs nested unboxings of field counts.
 data Wide = Wide Field Field Field Field Field Field Field Field
                  Field Field Field Field Field Field Field Field

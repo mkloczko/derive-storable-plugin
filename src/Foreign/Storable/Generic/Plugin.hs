@@ -70,7 +70,10 @@ orderingPass :: Flags -> IORef [[Type]] -> CoreToDo
 orderingPass flags io_ref = CoreDoPluginPass "GStorable - type ordering"
                                 (groupTypes flags io_ref)
 
-substitutionPass :: Flags -> IORef [[Type]] -> IORef (VarEnv InlinePragma) -> CoreToDo
+-- Save the original inlining pragma and export status of each method.
+type DeferredMethods = VarEnv (InlinePragma, Bool)
+
+substitutionPass :: Flags -> IORef [[Type]] -> IORef DeferredMethods -> CoreToDo
 substitutionPass flags order deferred = CoreDoPluginPass "GStorable - substitution" $ \guts -> do
     result <- gstorableSubstitution flags order guts
     methods <- liftIO $ readIORef deferred
@@ -82,7 +85,8 @@ substitutionPass flags order deferred = CoreDoPluginPass "GStorable - substituti
                               , Just w <- [methodAlias rhs], isLocalId w
                               , getOccName i == getOccName w]
         restore i
-            | Just pragma <- lookupVarEnv methods i = setInlinePragma i pragma
+            | Just (pragma, exported) <- lookupVarEnv methods i =
+                setInlinePragma (if exported then i else setIdNotExported i) pragma
             | i `elemVarSet` workers
             , NeverActive <- inlinePragmaActivation (idInlinePragma i)
             , let enabled = setInlineActivation i AlwaysActive
@@ -244,11 +248,14 @@ exposeSpecialised guts = do
 -- of same-module callers until their layouts have been simplified. Run
 -- again after specialisation for new concrete methods. Remember the exact
 -- pragma and leave NOINLINE and phase-controlled pragmas alone.
-deferInlining :: IORef (VarEnv InlinePragma) -> ModGuts -> CoreM ModGuts
+deferInlining :: IORef DeferredMethods -> ModGuts -> CoreM ModGuts
 deferInlining deferred guts = do
-    let methods = [(i, idInlinePragma i) | i <- bindersOfBinds (mg_binds guts), eligible i]
+    let methods = [(i, (idInlinePragma i, isExportedId i))
+                  | i <- bindersOfBinds (mg_binds guts), eligible i]
         delayed = mkVarSet (map fst methods)
-        delay i | i `elemVarSet` delayed = setInlineActivation i NeverActive
+        -- Prevent shorting out an exported alias such as readT = peekByteOff.
+        -- The method must retain its identity until its layout is folded.
+        delay i | i `elemVarSet` delayed = setIdExported (setInlineActivation i NeverActive)
                 | otherwise = i
     liftIO $ modifyIORef' deferred (\env -> extendVarEnvList env methods)
     return (mapTopBinders (delay . clearProvisionalLoopBreaker) guts)

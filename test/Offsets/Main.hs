@@ -307,6 +307,10 @@ checkProducts =
 
     let four = Four (Field 23) 0x4321 0x1234abcd 75
     checkRoundTrip p off (16, 4) four
+    expect (16, 4) (fourSize four, fourAlignment four)
+    fillBytes p 0x5a 32
+    writeFour p off four
+    expect four =<< readFour p off
     expect (23 :: Word32) =<< peekByteOff p off
     expect (0x4321 :: Word16) =<< peekByteOff p (off + 4)
     expect (0x1234abcd :: Word32) =<< peekByteOff p (off + 8)
