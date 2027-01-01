@@ -22,7 +22,7 @@ import GHC.Generics (Generic)
 import GHC.TypeLits (Nat)
 import Layout hiding (galignment)
 import qualified Layout
-import Specialised (Layer(..))
+import Specialised (Chunk(..), Layer(..))
 import System.Environment (lookupEnv, setEnv)
 import System.IO.Unsafe (unsafePerformIO)
 
@@ -423,6 +423,10 @@ checkLayers =
     expect (9 :: Word32) =<< peekByteOff p off
     expect (21 :: Word16) =<< peekByteOff p (off + 4)
     expect (27 :: Word8) =<< peekByteOff p (off + 6)
+    checkRoundTrip p off (8, 4) (Layer (ImportedField 71) (Chunk 11 :: Chunk 3))
+    expect (11 :: Word8) =<< peekByteOff p (off + 4)
+    checkRoundTrip p off (12, 4) (Layer (ImportedField 72) (Chunk 12 :: Chunk 4))
+    expect (12 :: Word8) =<< peekByteOff p (off + 4)
 
 checkImports :: IO ()
 checkImports =

@@ -34,6 +34,7 @@ import CoreArity (etaExpand)
 #endif
 
 #if MIN_VERSION_GLASGOW_HASKELL(9,14,0,0)
+import GHC.Builtin.Names (knownNatClassName)
 import GHC.Core.FVs (mkRuleInfo)
 import GHC.Core.Opt.Monad (initRuleEnv)
 import GHC.Core.Rules (getRules, roughTopNames)
@@ -179,7 +180,17 @@ exposeInstanceRules importedRules guts = mapTopBinders fixRules guts
         [(i, (f, args)) | (i, rhs) <- flattenBinds (mg_binds guts)
                         , isDefaultInlinePragma (idInlinePragma i)
                         , (Var f, args) <- [collectArgs rhs]
-                        , isDFunId f, all exprIsTrivial args]
+                        , (isDFunId f && all exprIsTrivial args) || literalNat f args]
+
+    -- A KnownNat literal uses the dictionary constructor directly.
+    -- Keep the cast and the type argument so a rule for one amount
+    -- of padding cannot match another.
+    literalNat f args
+        | Just dc <- isDataConWorkId_maybe f
+        , tyConName (dataConTyCon dc) == knownNatClassName
+        , [Type _, Cast (App (Var ns) (Lit _)) _] <- args
+        = isDataConWorkId ns
+    literalNat _ _ = False
 
     expose seen e@(Var i)
         | not (i `elemVarSet` seen)
