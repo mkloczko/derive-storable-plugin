@@ -107,6 +107,12 @@ fallbackWalk (x:xs) i
   | i == 0 = x
   | otherwise = fallbackWalk xs (i - 1)
 
+-- GHC can leave a selector partially applied, with the list supplied
+-- but the index still missing.
+{-# NOINLINE validDelta #-}
+validDelta :: Int -> Int
+validDelta = ([calcOffsets [(staticSize, 1), (1, 1)] !! 1] !!)
+
 -- A failed lookup and opaque indices must stay in their own branches
 -- without preventing the last, static lookup from folding.
 newtype Guarded = Guarded Word8 deriving (Eq, Show)
@@ -122,7 +128,7 @@ instance GStorable Guarded where
               | off == 3 = offsets !! (calcOffsets [(runtimeIndex 1, 1), (1, 1)] !! 1)
               | off == 4 = customWalk offsets 1
               | off == 5 = fallbackWalk offsets 2
-              | otherwise = calcOffsets [(staticSize, 1), (1, 1)] !! 1
+              | otherwise = validDelta (off - 6)
     in Guarded <$> peekByteOff p (off + delta)
   gpokeByteOff p off (Guarded x) = pokeByteOff p (off + 1) x
 
@@ -142,8 +148,8 @@ instance GStorable Selected where
     let small = calcOffsets [(staticSize + 1, 1), (1, 1)] !! 1
         wide  = calcOffsets [(staticSize + 3, 1), (1, 1)] !! 1
         -- Keep the index inside a list element lazy too.
-        ix = calcAlignment [runtimeIndex 2] + fromIntegral tag - 1
-        other = calcOffsets [(2, 1), (2, 1), (2, 1), (1, 1)] !! ix
+        ix = calcAlignment [runtimeIndex 2] - fromIntegral tag
+        other = reverse (calcOffsets [(2, 1), (2, 1), (2, 1), (1, 1)]) !! ix
         field = [small, wide, other] !! fromIntegral tag
     Selected tag <$> peekByteOff p (off + field)
   gpokeByteOff _ _ (Selected tag _) | tag > 2 = fail "invalid tag"

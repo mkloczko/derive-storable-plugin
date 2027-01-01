@@ -500,6 +500,8 @@ lookupParts scope e = do
         App fun ix
             | App f offsets <- untick fun
             , Just i <- indexer (wrap f)
+            -- A partial application of (!!) can end in the list itself.
+            , returns intTyCon ix || returns intPrimTyCon ix
             , let list = offsetList scope offsets
             -> Just (i, list, ix, wrap . App (App f list))
         _ -> Nothing
@@ -531,9 +533,7 @@ indexInputs scope = collect
     -- have an argument unboxed outside its own lookup.
     collect e
         | Just (_, list, ix, _) <- lookupParts scope e
-        , let cells = isConsList list
-        , cells || isOffsets list =
-            if cells then exprFreeVars ix `unionVarSet` collect list else exprFreeVars ix
+        = if isConsList list then exprFreeVars ix `unionVarSet` collect list else exprFreeVars ix
     collect (App a b) = collect a `unionVarSet` collect b
     collect (Cast e _) = collect e
     collect (Tick _ e) = collect e
@@ -684,15 +684,12 @@ rewriteOffsets expand visitHelper changed initial root = go initial root
 
     isInput i = i `elemVarSet` inputs
 
-    -- A dynamic tag can select between static offsets. Visit just the
-    -- original list argument, leaving the index and its ticks untouched.
+    -- A dynamic tag can select between static offsets. Follow the
+    -- partial application, including any alias for (xs !!), and
+    -- leave the original index and its ticks untouched.
     visitList scope (Let b e) = Let b <$> visitList scope e
     visitList scope (Tick t e) = Tick t <$> visitList scope e
-    visitList scope (App fun ix) = (`App` ix) <$> arg fun
-      where
-        arg (Tick t e) = Tick t <$> arg e
-        arg (App f xs) = App f <$> go scope xs
-        arg e = pure e
+    visitList scope (App fun ix) = (`App` ix) <$> go scope fun
     visitList _ e = pure e
 
     -- An index in an untaken branch may be out of bounds. A failed
