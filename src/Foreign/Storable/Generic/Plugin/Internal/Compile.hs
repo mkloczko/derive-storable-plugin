@@ -527,6 +527,8 @@ closed = isEmptyVarSet . exprFreeVars
 
 -- Expand type synonyms such as Alignment before checking the result.
 returns :: TyCon -> CoreExpr -> Bool
+returns _ Type{} = False
+returns _ Coercion{} = False
 returns tc e = case splitTyConApp_maybe (exprType e) of
     Just (t, []) -> tc == t
     _ -> False
@@ -587,9 +589,12 @@ loopScope (Rec [(i, rhs)]) scope
 loopScope _ scope = scope
 
 intOperand :: CoreExpr -> Bool
-intOperand (Type _) = False
-intOperand (Coercion _) = False
 intOperand e = returns intTyCon e || returns intPrimTyCon e
+
+-- Older simplifiers can float a comparison on an index separately
+-- from both the index and its use.
+indexDependency :: CoreExpr -> Bool
+indexDependency e = intOperand e || returns boolTyCon e
 
 -- | Collect possible inputs to a list index, including local bindings.
 -- GHC 8.2 and 8.4 leave some field counts as boxed Ints. Only consider
@@ -604,8 +609,8 @@ selector scope = snd . indexInfo scope
 -- lookups, possibly followed by unboxing the selected offset. If the
 -- index is the same in every branch, the condition only selects a
 -- list. An offset used in that condition can still be folded.
-choosesIndex :: [OffsetScope] -> [Alt Id] -> Bool
-choosesIndex scope alts@(_:_:_) = case traverse lookupBranch alts of
+choosesIndex :: [OffsetScope] -> VarSet -> [Alt Id] -> Bool
+choosesIndex scope inputs alts@(_:_:_) = case traverse lookupBranch alts of
     Just ((ix, local) : rest) ->
         let first = extendCoreMap emptyCoreMap ix ()
             differs (i, bound) = bound || isNothing (lookupCoreMap first i)
@@ -613,20 +618,38 @@ choosesIndex scope alts@(_:_:_) = case traverse lookupBranch alts of
     _ -> False
   where
     lookupBranch (Alt _ xs rhs) = do
-        (_, _, ix, _) <- lookupResult rhs
+        (ix, nested) <- lookupResult (stripTicksE (const True) rhs)
         -- Alternatives may reuse uniques for distinct binders.
         let free = exprFreeVars ix
-        return (literal ix, any (`elemVarSet` free) xs)
+        return (ix, nested || any (`elemVarSet` free) xs)
+
+    -- The branches can first unpack a tag, or even use an earlier
+    -- lookup to compute the final index. Include those bindings in
+    -- the comparison so each operand stays in its own scope.
+    lookupResult e
+        | Just (_, _, ix, _) <- lookupParts scope e = Just (literal ix, False)
+    lookupResult (Cast e _) = lookupResult e
+    lookupResult (Let b e) = do
+        (ix, nested) <- lookupResult e
+        return (Let b ix, nested)
+    lookupResult (Case e b _ [Alt c xs rhs])
+        | Just (ix, nested) <- lookupResult rhs =
+            Just (Case e b (exprType ix) [Alt c xs ix], nested)
+    lookupResult (Case e b _ branches) = do
+        (ix, nested) <- lookupResult e
+        -- An inlined indexing loop can be behind a sign check. The
+        -- first operands can agree while the result supplies a
+        -- different index in each branch.
+        let used (Alt _ xs _) = any (`elemVarSet` inputs) (b : xs)
+        return (ix, nested || any used branches)
+    lookupResult _ = Nothing
+
     -- Separate branches can refer to distinct floated copies of I# n.
     literal (Var i)
         | CoreUnfolding{uf_tmpl = arg@(App (Var box) (Lit _))} <- unfoldingInfo (idInfo i)
         , box == dataConWorkId intDataCon = arg
     literal e = e
-    lookupResult (Tick _ e) = lookupResult e
-    lookupResult (Cast e _) = lookupResult e
-    lookupResult (Case e _ _ _) = lookupResult e
-    lookupResult e = lookupParts scope (stripTicksE (const True) e)
-choosesIndex _ _ = False
+choosesIndex _ _ _ = False
 
 -- Collect both the index dependencies and whether the expression is a
 -- selector in one traversal. A lambda can be a selector if its argument
@@ -676,16 +699,17 @@ indexInfo scope = collect
         (deps, section) = collect rhs
         (uses, result) | section = indexInfo (IndexSelector i rhs : scope) e
                        | otherwise = collect e
-        shared | i `elemVarSet` uses, intOperand rhs = exprFreeVars rhs
+        shared | i `elemVarSet` uses, indexDependency rhs = exprFreeVars rhs
                | otherwise = emptyVarSet
     collect (Let b e) = (unionVarSets (uses : map inputs (getExprsBind b)), result)
       where (uses, result) = indexInfo (loopScope b scope) e
     -- GHC can float out the negative guard of a shared index and
     -- unbox it again at the actual lookup. Follow the dependency
     -- through the case so the guard cannot force it on its own.
-    collect (Case e b _ alts) = (unionVarSets (inputs e : condition : map branch alts), False)
+    collect (Case e b _ alts) = (unionVarSets [inputs e, condition, branches], False)
       where
-        condition | choosesIndex scope alts = exprFreeVars e
+        branches = unionVarSets (map branch alts)
+        condition | choosesIndex scope branches alts = exprFreeVars e
                   | otherwise = emptyVarSet
         branch (Alt _ xs rhs)
             | any (`elemVarSet` uses) (b : xs) = uses `unionVarSet` exprFreeVars e
@@ -742,15 +766,16 @@ payloadLayout known e
 
 -- A closed index can still diverge in an untaken branch. Check both the
 -- final operand and any expression unboxed to compute it. GHC 8.2 and
--- 8.4 can leave a boxed field count from the library's KnownNat worker.
+-- 8.4 can leave boxed field and constructor counts from KnownNat workers.
 safeIndexInput :: CoreExpr -> Bool
 #if !MIN_VERSION_GLASGOW_HASKELL(8,6,0,0)
--- Wide records can combine several boxed counts before a lookup.
+-- A wide record can add field counts. A sum can compare a tag with
+-- a constructor count before choosing a lookup.
 safeIndexInput (Case arg _ _ [Alt (DataAlt box) [_] e])
     | box == intDataCon = safeIndexInput arg && safeIndexInput e
 safeIndexInput (Case arg _ _ [Alt DEFAULT [] e])
     | (Var f, _) <- collectArgs arg
-    , fromModule "Foreign.Storable.Generic.Tools.TypeFuns" ["$wnoFields"] f
+    , fromModule "Foreign.Storable.Generic.Tools.TypeFuns" ["$wnoFields", "$wsumArity"] f
     = safeIndexInput e
 #endif
 safeIndexInput e = safeIndex e
@@ -917,7 +942,7 @@ rewriteOffsets known expand visitHelper changed initial root = go initial root
         -- GHC reuses uniques in disjoint alternatives and subexpressions.
         -- An index in one can share the unique of a lookup result in
         -- another. Confirm that there is an index use in this continuation.
-        keep = any usesInput alts || choosesIndex scope alts
+        keep = any usesInput alts || choosesIndex scope inputs alts
         usesInput (Alt _ xs rhs) = any (\i -> isInput i && i `elemVarSet` uses) (b : xs)
           where uses = indexInputs scope (stripTicksE (const True) (expand rhs))
         descend = (\s -> Case s b t) <$> (if keep then pure scrut else go scope scrut)
@@ -1121,8 +1146,8 @@ compileGroupsWithRoots roots flags groups rest = do
     raw = [(i, stripTicksE (const True) rhs) | (i, rhs) <- accessors ++ called]
     selectors = [IndexSelector i rhs | (i, rhs) <- raw, selector [] rhs]
     -- An inlined lookup can use a floated index again in its negative
-    -- guard. Follow integer aliases so the guard cannot force it early.
-    floatedIndices = transCloVarSet (dependencies intOperand) $
+    -- guard. Follow integer and Boolean aliases to keep the guard lazy.
+    floatedIndices = transCloVarSet (dependencies indexDependency) $
         unionVarSets [indexInputs selectors rhs | (_, rhs) <- raw]
     -- Only membership matters for this union.
     dependencies keep ids = unionVarSets
@@ -1159,7 +1184,7 @@ compileGroupsWithRoots roots flags groups rest = do
     -- Mark it before descending so recursive calls keep their binders.
     -- Only refresh unfoldings for methods and helpers with edits.
     visit edits rewrite i
-        | intOperand (Var i), i `elemVarSet` floatedIndices = return ()
+        | indexDependency (Var i), i `elemVarSet` floatedIndices = return ()
         | Just rhs <- lookupVarEnv helpers i = do
             (seen, _, _) <- liftIO $ readIORef edits
             unless (i `elemVarSet` seen) $ do

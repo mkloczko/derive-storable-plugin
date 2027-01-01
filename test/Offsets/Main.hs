@@ -148,6 +148,18 @@ selectFrom xs = inline (!!) xs
 combineOffsets :: (Int -> Int) -> Int -> Int
 combineOffsets get i = get i + 2 * get (1 - i)
 
+-- The comparison can float to a Bool binding while the index is
+-- shared by another branch. Each table lookup first unboxes the tag.
+sharedIndex :: Int
+sharedIndex = calcOffsets [(runtimeIndex 1, 1), (9, 1)] !! 1
+
+{-# NOINLINE guardedIndex #-}
+guardedIndex :: Word8 -> Int
+guardedIndex tag
+  | sharedIndex == 1 = [0, 1, 0, 1] !! i
+  | otherwise = [0, 1, 0, 1] !! (3 - i)
+  where i = fromIntegral (tag `mod` 4)
+
 -- A failed lookup and opaque indices must stay in their own branches
 -- without preventing the last, static lookup from folding.
 newtype Guarded = Guarded Word8 deriving (Eq, Show)
@@ -182,7 +194,16 @@ instance GStorable Guarded where
               -- Case-of-case can move the lookup into both branches.
               | off == 12 = let ix = calcOffsets [(runtimeIndex 1, 1), (6, 1)] !! 1
                             in dynamic !! (if ix == 0 then 0 else 1)
-              | otherwise = validDelta (off - 13)
+              -- Both alternatives start at index zero but the result
+              -- feeds a second lookup, sometimes through a sign check.
+              | off == 13 = let ix = calcOffsets [(runtimeIndex 1, 1), (7, 1)] !! 1
+                            in dynamic !! (if ix == 0 then other !! 0 else dynamic !! 0 + 1)
+              | off == 14 = let ix = calcOffsets [(runtimeIndex 1, 1), (8, 1)] !! 1
+                            in inline (!!) dynamic (if ix == 0 then other !! 0 else dynamic !! 0 + 1)
+              | off == 15 = guardedIndex (fromIntegral off)
+              | off == 16 = sharedIndex
+              | otherwise = validDelta (off - 17)
+        other = calcOffsets [(off, 1), (3, 1)]
         dynamic = calcOffsets [(1, 1), (off, 1)]
         -- The byte offset follows the index and the pointer.
         readers = [\_ _ -> return (Guarded 0), \q i -> Guarded <$> peekByteOff q i]
@@ -352,9 +373,9 @@ checkIndices = do
   expect 0 (paddedStart [])
   expect 4 (paddedStart [3])
   expect 3 (selectedEnd [3, 5])
-  allocaBytesAligned 16 4 $ \p -> do
-    forM_ [1..13] $ \off -> do
-      fillBytes p 0x5a 16
+  allocaBytesAligned 20 4 $ \p -> do
+    forM_ [1..17] $ \off -> do
+      fillBytes p 0x5a 20
       let value = Guarded (fromIntegral off)
       gpokeByteOff p off value
       expect value =<< gpeekByteOff p off
