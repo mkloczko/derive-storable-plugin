@@ -144,21 +144,26 @@ exposeEvidence :: ModGuts -> ModGuts
 #if MIN_VERSION_GLASGOW_HASKELL(9,14,0,0)
 exposeEvidence guts = mapTopBinders fixRules guts
   where
-    evidence = mkVarEnv [(i, rhs) | NonRec i rhs <- mg_binds guts
-                                   , isDefaultInlinePragma (idInlinePragma i)
-                                   , (Var f, args) <- [collectArgs rhs]
-                                   , isDFunId f, all exprIsTrivial args]
+    -- Each NonRec can only depend on preceding bindings. Build the
+    -- application inside out for nested evidence such as Identity (Identity a).
+    evidence = foldl' remember emptyVarEnv (mg_binds guts)
+    remember env (NonRec i rhs)
+        | isDefaultInlinePragma (idInlinePragma i)
+        , (fun@(Var f), args) <- collectArgs rhs
+        , isDFunId f, all exprIsTrivial args
+        = extendVarEnv env i (mkApps fun (map (expose env) args))
+    remember env _ = env
     fixRules i
         | isGStorableInstId i, rules@(_:_) <- idCoreRules i =
             setIdSpecialisation i (mkRuleInfo (map expand rules))
         | otherwise = i
     expand r@Rule{ru_bndrs = [], ru_args = args, ru_rhs = Var spec}
         | isSpecGStorableInstId spec =
-            let args' = map expose args
+            let args' = map (expose evidence) args
             in r{ru_args = args', ru_rough = roughTopNames args'}
     expand r = r
-    expose e@(Var i) = fromMaybe e (lookupVarEnv evidence i)
-    expose e = e
+    expose env e@(Var i) = fromMaybe e (lookupVarEnv env i)
+    expose _ e = e
 #else
 exposeEvidence = id
 #endif
