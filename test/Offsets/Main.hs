@@ -1,4 +1,5 @@
 {-# LANGUAGE CPP, DeriveGeneric, FlexibleInstances #-}
+{-# LANGUAGE DataKinds, KindSignatures #-}
 {-# LANGUAGE DerivingStrategies, GeneralizedNewtypeDeriving #-}
 {-# OPTIONS_GHC -fplugin=Foreign.Storable.Generic.Plugin #-}
 {-# OPTIONS_GHC -fplugin-opt=Foreign.Storable.Generic.Plugin:-crash #-}
@@ -17,6 +18,7 @@ import Foreign.Storable.Generic.Tools (calcAlignment, calcOffsets)
 import Fallback (Late(..))
 import GHC.Exts (inline)
 import GHC.Generics (Generic)
+import GHC.TypeLits (Nat)
 import Layout
 import System.Environment (lookupEnv, setEnv)
 import System.IO.Unsafe (unsafePerformIO)
@@ -127,6 +129,10 @@ data Pair a = Pair a Word8 deriving (Eq, Show, Generic)
 instance Storable a => GStorable (Pair a) where
   {-# SPECIALIZE instance GStorable (Pair Byte) #-}
 
+-- Concrete dictionary arguments can include literals and function types.
+data Packet (v :: Nat) callback = Packet Word8 Byte deriving (Eq, Show, Generic)
+instance GStorable (Packet 1 (Word8 -> IO ()))
+
 checkSmall :: IO ()
 checkSmall = do
   allocaBytesAligned 8 4 $ \p -> do
@@ -177,6 +183,10 @@ checkWide =
 checkProducts :: IO ()
 checkProducts =
   allocaBytesAligned 32 4 $ \p -> forM_ [4, 8] $ \off -> do
+    let packet = Packet 37 (Byte 41) :: Packet 1 (Word8 -> IO ())
+    checkRoundTrip p off (2, 1) packet
+    expect (41 :: Word8) =<< peekByteOff p (off + 1)
+
     let four = Four (Field 23) 0x4321 0x1234abcd 75
     checkRoundTrip p off (16, 4) four
     expect (23 :: Word32) =<< peekByteOff p off
