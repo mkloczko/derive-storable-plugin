@@ -47,3 +47,4 @@ data ExternalPair a = ExternalPair a Word8 deriving (Eq, Show, Generic)
 instance Storable a => GStorable (ExternalPair a) where
   {-# SPECIALIZE instance GStorable (ExternalPair ImportedField) #-}
   {-# SPECIALIZE instance GStorable (ExternalPair (Identity ImportedField)) #-}
+  {-# SPECIALIZE instance GStorable (ExternalPair ExternalBox) #-}

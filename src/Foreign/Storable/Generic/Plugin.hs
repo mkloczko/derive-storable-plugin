@@ -41,6 +41,7 @@ import GHC.Core.Rules (roughTopNames)
 import Data.Maybe
 #if !MIN_VERSION_GLASGOW_HASKELL(8,6,0,0)
 import Data.Int (Int32)
+import Foreign.Storable.Generic.Plugin.Internal.Compile (isOffsets)
 #endif
 
 import Foreign.Storable.Generic.Plugin.Internal
@@ -331,7 +332,13 @@ exposeImportedMethods binds = map (mapBindingRhs expose) binds
 
     expose i rhs
         | concrete i = go rhs
-        | i `elemVarSet` workers = exposeLayouts emptyVarSet rhs
+        -- GHC may have just specialised an imported method locally.
+        -- Its body can still use the field's exported layout aliases.
+        | i `elemVarSet` workers || isSpecGStorableInstId i = exposeLayouts emptyVarSet rhs
+#if !MIN_VERSION_GLASGOW_HASKELL(8,6,0,0)
+        -- The first simplifier can already have floated the list out.
+        | isOffsets rhs = exposeLayouts emptyVarSet rhs
+#endif
         | otherwise = rhs
 
     go (Tick t e) = Tick t (go e)
@@ -395,7 +402,20 @@ putPasses flags todos ph0 sp = do
             exposeSpecialised (exposeEvidence guts) >>= deferInlining deferred
         special = CoreDoPluginPass "GStorable - defer specialisations" $ \guts ->
             deferInlining deferred guts {mg_binds = exposeImportedMethods (mg_binds guts)}
-        new_todos = prepare : concat [before_spec, [special, ordering], before_ph0, [substitute], after_ph0]
+#if !MIN_VERSION_GLASGOW_HASKELL(8,6,0,0)
+        -- Inlining a specialised instance can introduce another record
+        -- with its own field counts. Expose them before the next phase
+        -- floats its offsets out of the method.
+        fields = CoreDoPluginPass "GStorable - expose field layouts" $ \guts ->
+            return guts {mg_binds = exposeImportedMethods (mg_binds guts)}
+        prepareFields (t@CoreDoSimplify{} : ts) = t : fields : ts
+        prepareFields (t : ts) = t : prepareFields ts
+        prepareFields [] = []
+#else
+        prepareFields = id
+#endif
+        new_todos = prepare : concat [before_spec, [special, ordering], prepareFields before_ph0,
+                                      [substitute], after_ph0]
     return new_todos
 
 -- | Inform about installation errors.

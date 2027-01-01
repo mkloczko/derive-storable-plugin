@@ -42,6 +42,12 @@ newtype ImportedIdentity = ImportedIdentity (ExternalPair (Identity ImportedFiel
   deriving stock (Eq, Show)
   deriving newtype GStorable
 
+-- An imported specialisation can inline a field method which has
+-- its own offset loop.
+newtype ImportedBox = ImportedBox (ExternalPair ExternalBox)
+  deriving stock (Eq, Show)
+  deriving newtype GStorable
+
 newtype ImportedNested = ImportedNested Envelope
   deriving stock (Eq, Show)
   deriving newtype GStorable
@@ -417,6 +423,11 @@ checkImports =
     expect (39 :: Word32) =<< peekByteOff p (off + 20)
     fillBytes p 0x5a 32
     let boxed = ExternalBox (External (ImportedField 0x4321) 47)
+    checkRoundTrip p off (12, 4) (ImportedBox (ExternalPair boxed 31))
+    expect (0x4321 :: Word32) =<< peekByteOff p off
+    expect (47 :: Word8) =<< peekByteOff p (off + 4)
+    expect (31 :: Word8) =<< peekByteOff p (off + 8)
+    fillBytes p 0x5a 32
     checkRoundTrip p off (24, 4) (WithExternal nested boxed)
     expect (0x4321 :: Word32) =<< peekByteOff p (off + 16)
     expect (47 :: Word8) =<< peekByteOff p (off + 20)

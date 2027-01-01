@@ -29,6 +29,7 @@ module Foreign.Storable.Generic.Plugin.Internal.Compile
     , isLitOrGlobal
     , inScopeAll
     , isIndexer
+    , isOffsets
     , caseExprIndex
     -- GStorable compilation-substitution
     , compileGStorableBind
@@ -317,21 +318,24 @@ offsetSubstitution b@(NonRec id expr) = do
 
 -- | Scoped variables for optimising offsets.
 data OffsetScope = IntList Id CoreExpr
-                 | IntPrimVal  Id CoreExpr
+                 | IntPrimVal Id CoreExpr
+                 | IndexLoop Id CoreExpr
 
 -- | Get 'Id' from 'OffsetScope'
 getScopeId   :: OffsetScope -> Id
 getScopeId (IntList      id _) = id
 getScopeId (IntPrimVal   id _) = id
+getScopeId (IndexLoop    id _) = id
 
 -- | Get 'CoreExpr' from 'OffsetScope'
 getScopeExpr :: OffsetScope -> CoreExpr
 getScopeExpr (IntList      _ expr) = expr
 getScopeExpr (IntPrimVal   _ expr) = expr
+getScopeExpr (IndexLoop    _ expr) = expr
 
 instance Outputable OffsetScope where
-    ppr (IntList    id expr) = ppr id <+> ppr (getUnique id) <+> comma <+> ppr expr
-    ppr (IntPrimVal id expr) = ppr id <+> ppr (getUnique id) <+> comma <+> ppr expr
+    ppr entry = ppr i <+> ppr (getUnique i) <+> comma <+> ppr (getScopeExpr entry)
+      where i = getScopeId entry
 
 #if !MIN_VERSION_GLASGOW_HASKELL(9,2,0,0)
     pprPrec _ el = ppr el
@@ -379,7 +383,9 @@ isLitOrGlobal _ = Nothing
 
 -- | Look up a previously resolved offset list or unboxed index operand.
 inScopeAll :: [OffsetScope] -> CoreExpr -> Maybe CoreExpr
-inScopeAll scope e = getScopeExpr <$> lookupScope scope e
+inScopeAll scope e = case lookupScope scope e of
+    Just IndexLoop{} -> Nothing
+    item -> getScopeExpr <$> item
 
 lookupScope :: [OffsetScope] -> CoreExpr -> Maybe OffsetScope
 lookupScope scope (Var i) = find (matches . getScopeId) scope
@@ -414,6 +420,8 @@ untick = stripTicksTopE (not . tickishCounts)
 
 isOffsets :: CoreExpr -> Bool
 isOffsets e
+    -- The simplifier can float the worker for zip around calcOffsets.
+    | Let _ body <- untick e = isOffsets body
     | App fun _ <- untick e, Var f <- untick fun = isLayoutHelper ["calcOffsets"] f
     | otherwise = False
 
@@ -497,18 +505,17 @@ caseExprIndex scope e = do
 type LookupParts = (Id, CoreExpr, CoreExpr, CoreExpr -> CoreExpr)
 
 lookupParts :: [OffsetScope] -> CoreExpr -> Maybe LookupParts
-lookupParts scope e = do
-    let (wrap, body) = case e of
-            Let b@(Rec [_]) call -> (Let b, untick call)
-            _ -> (id, e)
-    case body of
-        App fun ix
-            | App f offsets <- untick fun
-            , Just i <- indexer (wrap f)
-            , listArgument offsets
-            , let list = offsetList scope offsets
-            -> Just (i, list, ix, wrap . App (App f list))
-        _ -> Nothing
+lookupParts scope (Let b@(Rec [_]) call) = lookupParts (loopScope b scope) (untick call)
+lookupParts scope (App fun ix)
+    | App f offsets <- untick fun
+    , let wrap = case lookupScope scope (untick f) of
+              Just (IndexLoop v rhs) -> Let (Rec [(v, rhs)])
+              _ -> id
+    , Just i <- indexer (wrap f)
+    , listArgument offsets
+    , let list = offsetList scope offsets
+    = Just (i, list, ix, wrap . App (App f list))
+lookupParts _ _ = Nothing
 
 offsetLookup :: [OffsetScope] -> LookupParts -> Maybe (Id, CoreExpr)
 offsetLookup scope (i, list, ix, rebuild) = do
@@ -527,6 +534,13 @@ indexOperand scope = operand
     operand (App a b) = App (operand a) (operand b)
     operand (Tick t x) = Tick t (operand x)
     operand x = fromMaybe x (inScopeAll scope x)
+
+-- A floated list loop can enclose a case or another lookup. Keep its
+-- binding available to close just the saturated call for evaluation.
+loopScope :: CoreBind -> [OffsetScope] -> [OffsetScope]
+loopScope b@(Rec [(i, rhs)]) scope
+    | Just _ <- indexer (Let b (Var i)) = IndexLoop i rhs : scope
+loopScope _ scope = scope
 
 -- GHC 8.2 and 8.4 leave some field counts as boxed Ints. Only consider
 -- unboxings whose results are actually used as indices in offset lookups.
@@ -550,7 +564,8 @@ indexInputs scope = collect
                 deps | i `elemVarSet` uses, returns intPrimTyCon rhs = exprFreeVars rhs
                      | otherwise = emptyVarSet
             in unionVarSets [collect rhs, uses, deps]
-    collect (Let b e) = unionVarSets (map collect (e : getExprsBind b))
+    collect (Let b e) =
+        unionVarSets (indexInputs (loopScope b scope) e : map collect (getExprsBind b))
     collect (Case e _ _ alts) =
         unionVarSets (map collect (e : [rhs | Alt _ _ rhs <- alts]))
     collect _ = emptyVarSet
@@ -659,9 +674,9 @@ rewriteOffsets expand visitHelper changed initial root = go initial root
                        = IntPrimVal i val : scope
                        | otherwise = scope
             Let (NonRec i rhs') <$> go scope' e
-    go scope (Let (Rec pairs) e) = do
+    go scope (Let b@(Rec pairs) e) = do
         pairs' <- traverse (\(i, rhs) -> (,) i <$> go scope rhs) pairs
-        Let (Rec pairs') <$> go scope e
+        Let (Rec pairs') <$> go (loopScope b scope) e
     go scope (Case scrut b t alts)
         | [Alt (DataAlt con) [x] rhs] <- alts
         , con == intDataCon
