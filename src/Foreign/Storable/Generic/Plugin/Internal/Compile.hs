@@ -53,7 +53,8 @@ import GHC.Plugins (collectArgs, exprType, nameModule_maybe, moduleName, moduleN
 import GHC.Plugins (localiseId, setIdNotExported, mkEmptySubst, mkInScopeSet, exprFreeVars, extendVarSetList, substExpr)
 import GHC.Core (Bind(..),Expr(..), CoreExpr, CoreBind, CoreProgram, Alt(..), AltCon(..), isId, Unfolding(..))
 import GHC.Types.Literal (Literal(..))
-import GHC.Types.Id      (isLocalId, isGlobalId,setIdInfo, Id)
+import GHC.Builtin.PrimOps (PrimOp(IntSubOp))
+import GHC.Types.Id      (isPrimOpId_maybe, isLocalId, isGlobalId,setIdInfo, Id)
 import GHC.Types.Id.Info (IdInfo(..), setUnfoldingInfo, unfoldingInfo)
 import GHC.Types.Var             (Var(..))
 import GHC.Types.Name            (getOccName,mkOccName,getSrcSpan)
@@ -94,7 +95,8 @@ import GhcPlugins (collectArgs, exprType, nameModule_maybe, moduleName, moduleNa
 import GhcPlugins (localiseId, setIdNotExported, mkEmptySubst, mkInScopeSet, exprFreeVars, extendVarSetList, substExpr)
 import CoreSyn (Bind(..),Expr(..), CoreExpr, CoreBind, CoreProgram, Alt, AltCon(..), isId, Unfolding(..))
 import Literal (Literal(..))
-import Id  (isLocalId, isGlobalId,setIdInfo, Id)
+import PrimOp (PrimOp(IntSubOp))
+import Id  (isPrimOpId_maybe, isLocalId, isGlobalId,setIdInfo, Id)
 import IdInfo (IdInfo(..), setUnfoldingInfo)
 import Var (Var(..))
 import Name (getOccName,mkOccName,getSrcSpan)
@@ -248,12 +250,15 @@ tryCompileExpr id core_expr = do
 
 -- | A small helper - create an integer literal.
 intLiteral :: (Integral a) => a -> CoreExpr
+intLiteral = Lit . intLit . fromIntegral
+
+intLit :: Integer -> Literal
 #if   MIN_VERSION_GLASGOW_HASKELL(9,0,1,0)
-intLiteral i =  Lit $ LitNumber LitNumInt (fromIntegral i)
+intLit i = LitNumber LitNumInt i
 #elif MIN_VERSION_GLASGOW_HASKELL(8,6,0,0)
-intLiteral i =  Lit $ LitNumber LitNumInt (fromIntegral i) intPrimTy
+intLit i = LitNumber LitNumInt i intPrimTy
 #else
-intLiteral i = Lit $ MachInt $ fromIntegral i
+intLit = MachInt
 #endif
 
 -- | Create an expression of form: \x -> 16
@@ -383,8 +388,10 @@ lookupScope _ _ = Nothing
 -- | Both the boxed (!!) and its worker occur in optimised Core.
 -- Newer versions of base pass a call stack too.
 isIndexer :: Id -> Bool
-isIndexer i = any (\m -> fromModule m ["!!", "$w!!"] i)
-                 ["GHC.List", "GHC.Internal.List"]
+isIndexer = listFunction ["!!", "$w!!"]
+
+listFunction :: [String] -> Id -> Bool
+listFunction names i = any (\m -> fromModule m names i) ["GHC.List", "GHC.Internal.List"]
 
 -- Only recognise the layout helpers from derive-storable. In particular,
 -- an ordinary list called "offsets" need not even contain Ints.
@@ -422,12 +429,31 @@ indexer f = case collectArgs (stripTicksE (not . tickishCounts) f) of
         | loop == result
         , Lam xs (Lam ix (Case (Var arg) _ _ alts)) <- body
         , xs == arg
-        , [Alt (DataAlt nil) [] _, Alt (DataAlt cons) [y, ys] step] <- alts
+        , [Alt (DataAlt nil) [] onEmpty, Alt (DataAlt cons) [y, ys] step] <- alts
         , nil == nilDataCon, cons == consDataCon
-        , let used = exprFreeVars step
-        , all (`elemVarSet` used) [loop, ix, y, ys]
+        , any (listFunction ["tooLarge", "$wtooLarge"]) (getIdsExpr onEmpty)
+        , indexStep loop ix y ys step
         -> Just loop
     _ -> Nothing
+
+-- Merely mentioning the head, tail and index also matches user-defined
+-- traversals. (!!) returns the head at zero and decrements on the tail.
+indexStep :: Id -> Id -> Id -> Id -> CoreExpr -> Bool
+indexStep loop ix y ys e
+    | Case (Var arg) _ _ [Alt (DataAlt box) [raw] body] <- e
+    , arg == ix, box == intDataCon = step raw body
+    | otherwise = step ix e
+  where
+    step i (Case (Var v) b _ [Alt DEFAULT [] recurse, Alt (LitAlt n) [] (Var r)])
+        | v == i, n == intLit 0, r == y
+        , App (App (Var self) (Var rest)) arg <- recurse, self == loop, rest == ys
+        , App (App (Var sub) (Var j)) (Lit one) <- unbox arg
+        , Just IntSubOp <- isPrimOpId_maybe sub
+        = (j == i || j == b) && one == intLit 1
+    step _ _ = False
+
+    unbox (App (Var box) x) | box == dataConWorkId intDataCon = x
+    unbox x = x
 
 closed :: CoreExpr -> Bool
 closed = isEmptyVarSet . exprFreeVars
@@ -441,11 +467,15 @@ returns tc e = case splitTyConApp_maybe (exprType e) of
 -- | Rebuild a closed, boxed Int lookup. Keep all original arguments,
 -- including the call stack if present. Substitute known index operands.
 caseExprIndex :: [OffsetScope] -> CoreExpr -> Maybe CoreExpr
-caseExprIndex scope = fmap snd . offsetLookup scope
+caseExprIndex scope e = do
+    parts <- lookupParts scope e
+    snd <$> offsetLookup scope parts
 
 -- An inlined indexing loop may still be a join point. Match its call
 -- inside the letrec and keep the jump saturated and in tail position.
-lookupParts :: [OffsetScope] -> CoreExpr -> Maybe (Id, CoreExpr, CoreExpr, CoreExpr -> CoreExpr)
+type LookupParts = (Id, CoreExpr, CoreExpr, CoreExpr -> CoreExpr)
+
+lookupParts :: [OffsetScope] -> CoreExpr -> Maybe LookupParts
 lookupParts scope e = do
     let (wrap, body) = case e of
             Let b@(Rec [_]) call -> (Let b, untick call)
@@ -458,9 +488,8 @@ lookupParts scope e = do
             -> Just (i, list, ix, wrap . App (App f list))
         _ -> Nothing
 
-offsetLookup :: [OffsetScope] -> CoreExpr -> Maybe (Id, CoreExpr)
-offsetLookup scope e = do
-    (i, _, ix, rebuild) <- lookupParts scope e
+offsetLookup :: [OffsetScope] -> LookupParts -> Maybe (Id, CoreExpr)
+offsetLookup scope (i, _, ix, rebuild) = do
     let index = indexOperand scope ix
         call = rebuild index
     guard (closed call && returns intTyCon call && exprOkForSpeculation index)
@@ -565,7 +594,10 @@ offsetSubstitutionTree initial root = Right <$> go initial root
     go :: [OffsetScope] -> CoreExpr -> CoreM CoreExpr
     go _ e@(Var _) = pure (fromMaybe e (inScopeAll initial e))
     go scope e
-        | Just (i, call) <- offsetLookup scope e = foldInt e i call boxedInt
+        | Just parts <- lookupParts scope e =
+            case offsetLookup scope parts of
+                Just (i, call) -> foldInt e i call boxedInt
+                Nothing -> pure e
     go scope e@(App a b)
         | Just (i, call, result) <- payloadLayout e = foldInt e i call result
         | otherwise = App <$> go scope a <*> go scope b
@@ -576,9 +608,9 @@ offsetSubstitutionTree initial root = Right <$> go initial root
     go scope (Let b@(NonRec i rhs) e)
         | isOffsets rhs, closed rhs = Let b <$> go (IntList i rhs : scope) e
         | otherwise = do
-            rhs' <- go scope rhs
+            rhs' <- if isInput i then pure rhs else go scope rhs
             let val = indexOperand scope rhs'
-                scope' | i `elemVarSet` inputs, returns intPrimTyCon rhs', closed val
+                scope' | isInput i, returns intPrimTyCon rhs', closed val
                        = IntPrimVal i val : scope
                        | otherwise = scope
             Let (NonRec i rhs') <$> go scope' e
@@ -588,7 +620,7 @@ offsetSubstitutionTree initial root = Right <$> go initial root
     go scope (Case scrut b t alts)
         | [Alt (DataAlt con) [x] rhs] <- alts
         , con == intDataCon
-        , (x `elemVarSet` inputs && safeIndexInput scrut) || inlinedArity scrut
+        , (isInput x && safeIndexInput scrut) || inlinedArity scrut
         , closed scrut = do
             value <- exprToIntVal x scrut
             case value of
@@ -599,9 +631,15 @@ offsetSubstitutionTree initial root = Right <$> go initial root
                     rebuild <$> go (val : scope) rhs
         | otherwise = descend
       where
-        descend = (\s -> Case s b t) <$> go scope scrut <*> traverse visit alts
+        -- Descending into a rejected index can still force it through
+        -- another lookup or a payload alignment inside the scrutinee.
+        keep = isInput b || any (\(Alt _ xs _) -> any isInput xs) alts
+        descend = (\s -> Case s b t) <$> (if keep then pure scrut else go scope scrut)
+                                    <*> traverse visit alts
         visit (Alt a xs rhs) = Alt a xs <$> go scope rhs
     go _ e = pure e
+
+    isInput i = i `elemVarSet` inputs
 
     -- An index in an untaken branch may be out of bounds. A failed
     -- projection must stay lazy, without losing other successful folds.

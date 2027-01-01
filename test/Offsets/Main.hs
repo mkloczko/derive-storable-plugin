@@ -13,7 +13,7 @@ import Foreign.Marshal.Alloc (allocaBytesAligned)
 import Foreign.Marshal.Utils (fillBytes)
 import Foreign.Ptr (Ptr)
 import Foreign.Storable.Generic (GStorable (..), Storable (..))
-import Foreign.Storable.Generic.Tools (calcOffsets)
+import Foreign.Storable.Generic.Tools (calcAlignment, calcOffsets)
 import Fallback (Late(..))
 import GHC.Generics (Generic)
 import Layout
@@ -75,16 +75,29 @@ runtimeIndex i = unsafePerformIO $ do
   running <- lookupEnv "DERIVE_STORABLE_PLUGIN_STATIC_SIZE"
   return (if running == Just "1" then i else 0)
 
--- A failed lookup and an opaque index must both stay in their own
--- branches without preventing the static lookup from folding.
+-- This traversal uses the head, tail and index just like (!!), but
+-- computes a new value when it reaches the selected element.
+{-# NOINLINE customWalk #-}
+customWalk :: [Int] -> Int -> Int
+customWalk [] _ = 0
+customWalk (x:xs) i
+  | i == 0 = runtimeIndex x
+  | otherwise = customWalk xs (i - 1)
+
+-- A failed lookup and opaque indices must stay in their own branches
+-- without preventing the last, static lookup from folding.
 newtype Guarded = Guarded Word8 deriving (Eq, Show)
 
 instance GStorable Guarded where
   gsizeOf _ = 2
   galignment _ = 1
   gpeekByteOff p off =
-    let delta | off == 0 = calcOffsets [(1, 1)] !! 3
-              | off == 1 = calcOffsets [(1, 1), (1, 1)] !! runtimeIndex 1
+    let offsets = calcOffsets [(1, 1), (1, 1)]
+        delta | off == 0 = calcOffsets [(1, 1)] !! 3
+              | off == 1 = offsets !! runtimeIndex 1
+              | off == 2 = calcOffsets [(1, 1), (1, 1), (1, 1)] !! calcAlignment [runtimeIndex 2] - 1
+              | off == 3 = offsets !! (calcOffsets [(runtimeIndex 1, 1), (1, 1)] !! 1)
+              | off == 4 = customWalk offsets 1
               | otherwise = calcOffsets [(staticSize, 1), (1, 1)] !! 1
     in Guarded <$> peekByteOff p (off + delta)
   gpokeByteOff p off (Guarded x) = pokeByteOff p (off + 1) x
@@ -124,11 +137,10 @@ main = do
     gpokeByteOff p 2 other
     expect (90 :: Word8) =<< peekByteOff p 4
     expect other =<< gpeekByteOff p 2
-    gpokeByteOff p 2 (Guarded 17)
-    expect (Guarded 17) =<< gpeekByteOff p 2
-    fillBytes p 0x5a 8
-    gpokeByteOff p 1 (Guarded 19)
-    expect (Guarded 19) =<< gpeekByteOff p 1
+    forM_ [1..5] $ \off -> do
+      fillBytes p 0x5a 8
+      gpokeByteOff p off (Guarded 19)
+      expect (Guarded 19) =<< gpeekByteOff p off
     bad <- try (gpeekByteOff p 0) :: IO (Either ErrorCall Guarded)
     case bad of
       Left _ -> return ()
@@ -186,6 +198,7 @@ main = do
     expect (6 :: Word8) =<< peekByteOff p (off + 4)
     expect imported =<< gpeekByteOff p off
 
+    fillBytes p 0x5a 32
     checkRoundTrip p off (8, 4) imported
     let enclosing = WithImported 1 imported 8
     fillBytes p 0x5a 32
@@ -203,6 +216,7 @@ main = do
     expect (0x1234 :: Word32) =<< peekByteOff p (off + 4)
     expect (6 :: Word8) =<< peekByteOff p (off + 8)
     expect (0x7654 :: Word16) =<< peekByteOff p (off + 12)
+    fillBytes p 0x5a 32
     checkRoundTrip p off (20, 4) (WithExternal nested 47)
     expect (47 :: Word8) =<< peekByteOff p (off + 16)
 
