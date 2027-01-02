@@ -199,6 +199,9 @@ import Literal (LitNumType(..))
 import Unsafe.Coerce
 
 import Data.List
+#if !MIN_VERSION_GLASGOW_HASKELL(8,6,0,0)
+import Data.Int (Int32)
+#endif
 import Data.Maybe
 #if MIN_VERSION_GLASGOW_HASKELL(9,2,0,0)
 import GHC.Core.Map.Expr (emptyCoreMap, extendCoreMap, lookupCoreMap)
@@ -903,15 +906,16 @@ profiledIndex = profiled . untick
 inlinedArity :: CoreExpr -> Bool
 #if !MIN_VERSION_GLASGOW_HASKELL(8,6,0,0)
 inlinedArity (Tick t e) | not (tickishCounts t) = inlinedArity e
-inlinedArity (Case (Lit (LitInteger n _)) _ _ (Alt (DataAlt box) [_] path : _))
-    | n >= 0, n <= toInteger (maxBound :: Int)
-    , fromModule "GHC.Integer.Type" ["S#"] (dataConWorkId box)
-    = uses "wordToInteger" && uses "integerToInt" && countExpr body
+inlinedArity (Case (Lit (LitInteger n _)) _ _ alts)
+    | n >= 0, n <= toInteger (maxBound :: Int32)
+    , [path] <- [p | Alt (DataAlt box) [_] p <- alts
+                   , fromModule "GHC.Integer.Type" ["S#"] (dataConWorkId box)]
+    = let body = stripTicksE countTick path
+          uses name = any (fromModule "GHC.Integer.Type" [name]) (getIdsExpr body)
+      in uses "wordToInteger" && uses "integerToInt" && countExpr body
   where
-    body = stripTicksE countTick path
     countTick (ProfNote cc _ _) = isCountCentre cc
     countTick t = not (tickishCounts t)
-    uses name = any (fromModule "GHC.Integer.Type" [name]) (getIdsExpr body)
 
     -- Only S# is reachable for a small nonnegative literal. Case-of-case
     -- can move arbitrary index code into that branch, so check the whole
