@@ -122,7 +122,7 @@ import HscTypes (HscEnv,ModGuts(..))
 import CoreMonad (CoreM,CoreToDo(..), getHscEnv, getDynFlags)
 import CoreLint (lintExpr)
 import BasicTypes (CompilerPhase(..), Boxity(..))
-import Type (isAlgType, splitTyConApp_maybe)
+import Type (isAlgType, isUnliftedType, splitTyConApp_maybe)
 import TyCon (TyCon, algTyConRhs, visibleDataCons)
 import TysWiredIn
 import DataCon    (dataConWorkId,dataConOrigArgTys)
@@ -1195,12 +1195,12 @@ replaceIdsBind gstorable_bs other_bs (Rec    recs) = Rec $ map (\(id,e) -> (id,r
 -- | Rebind the entire recursive group locally. Top-level names can be
 -- exported or external. Put the original Ids in scope so GHC freshens the
 -- binders and consistently rewrites recursive calls and the result.
-localRec :: CoreExpr -> [(Id, CoreExpr)] -> CoreExpr
-localRec body [] = body
-localRec body pairs =
+localRec :: VarSet -> CoreExpr -> [(Id, CoreExpr)] -> CoreExpr
+localRec _ body [] = body
+localRec avoid body pairs =
     let local i = setIdNotExported (localiseId i)
         expr = Let (Rec [(local i, rhs) | (i, rhs) <- pairs]) body
-        scope = extendVarSetList (exprFreeVars expr) (map fst pairs)
+        scope = extendVarSetList (avoid `unionVarSet` exprFreeVars expr) (map fst pairs)
     in substExpr
 #if !MIN_VERSION_GLASGOW_HASKELL(9,0,1,0)
          (text "localRec")
@@ -1224,11 +1224,11 @@ replaceIds gstorable_bs other_bs e@(Var id)
     | isLocalId id
     , ([id_here],rest) <- partition (\x -> id `elem` (map fst x)) $ [bs | Rec bs <- gstorable_bs]
     = let gs = [b | b@(NonRec _ _) <- gstorable_bs] ++ map Rec rest
-      in localRec (Var id) [(i, replaceIds gs other_bs e') | (i,e') <- id_here]
+      in localRec emptyVarSet (Var id) [(i, replaceIds gs other_bs e') | (i,e') <- id_here]
     | isLocalId id
     , ([id_here],rest) <- partition (\x -> id `elem` (map fst x)) $ [bs | Rec bs <- other_bs]
     = let os = [b | b@(NonRec _ _) <- other_bs] ++ map Rec rest
-      in localRec (Var id) [(i, replaceIds gstorable_bs os e') | (i,e') <- id_here]
+      in localRec emptyVarSet (Var id) [(i, replaceIds gstorable_bs os e') | (i,e') <- id_here]
     -- If is a global id, or id was not found (local inside the expression) - leave it alone.
     | otherwise = e
 -- Replace on the left and right side of application.
@@ -1303,21 +1303,19 @@ compileGroupsWithRoots roots flags groups rest = do
     prepared = [(b, replaceIdsBind shared [] b, withHelpers (exprFreeVars rhs))
                | b@(NonRec _ rhs) <- methods]
 
-    -- The interpreter may need a whole chain of helper functions to
-    -- evaluate a field size. Keep each reachable function once in its
-    -- local binding group instead of copying it at every call site.
-    -- Follow only the bindings that we put in the group. Crossing an
-    -- intervening value would copy its dependencies again on substitution.
-    functions = [(i, e) | NonRec i e@(Lam x _) <- rest, isId x]
-    withFunctions = transCloVarSet (dependencies (mkVarEnv functions) (const True))
+    -- replaceIds will visit the interpreter copy. Reserve every module
+    -- binder so it cannot mistake a fresh local for a top-level helper.
+    topLevel = mkVarSet scope
+    -- Keep dependencies shared across type lambdas and intervening
+    -- constants. Only lifted values can go in the local recursive group.
     shared = map share rest
-    share (NonRec i (Lam x body)) | isId x =
-        let deps = withFunctions (exprFreeVars body)
-            -- The interpreter needs only the new local definitions.
+    share (NonRec i (Lam x body)) =
+        let deps = withHelpers (exprFreeVars body)
             -- Stable unfoldings can still refer to the original helpers.
             needed = [(setIdInfo f vanillaIdInfo, rhs)
-                     | (f, rhs) <- functions, f `elemVarSet` deps]
-        in NonRec i (Lam x (localRec body needed))
+                     | (f, rhs) <- helperBinds, f `elemVarSet` deps
+                     , not (isUnliftedType (varType f))]
+        in NonRec i (Lam x (localRec topLevel body needed))
     share b = b
 
     -- Each dependency layer shares its set of static alignments.
