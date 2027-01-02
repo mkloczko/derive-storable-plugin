@@ -1286,7 +1286,10 @@ compileGroupsWithRoots roots flags groups rest = do
     -- An index can travel through several helpers before reaching (!!).
     -- Classify their callers too, without expanding the shared bodies.
     selectors = findSelectors [] raw
-    findSelectors known pending = case partition (selector known . snd) pending of
+    -- A top-level indexing loop only calls itself. Recognise its shape
+    -- directly so calls to it keep their index lazy, just like local loops.
+    selects known (i, rhs) = indexLoop (\_ _ -> True) i rhs || selector known rhs
+    findSelectors known pending = case partition (selects known) pending of
         ([], _) -> known
         (more, others) -> findSelectors (map (uncurry IndexSelector) more ++ known) others
     -- An inlined lookup can use a floated index again in its negative

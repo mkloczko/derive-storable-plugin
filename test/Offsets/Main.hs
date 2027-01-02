@@ -140,6 +140,14 @@ customWalk (x:xs) i
   | i == 0 = runtimeIndex x
   | otherwise = customWalk xs (i - 1)
 
+-- A top-level loop can index a list without calling (!!) at all.
+{-# NOINLINE topLoop #-}
+topLoop :: [Int] -> Int -> Int
+topLoop [] _ = 0
+topLoop (x:xs) i
+  | i == 0 = x
+  | otherwise = topLoop xs (i - 1)
+
 -- An inlined lookup in the fallback still belongs to this traversal.
 {-# NOINLINE fallbackWalk #-}
 fallbackWalk :: [Int] -> Int -> Int
@@ -240,6 +248,7 @@ instance GStorable Guarded where
               | off == 19 = let ix = calcOffsets [(runtimeIndex 1, 1), (11, 1)] !! 1
                             in inline (!!) dynamic (if ix == 0 then -1 else 1)
               | off == 20 = nextDelta (calcOffsets [(runtimeIndex 1, 1), (12, 1)] !! 1)
+              | off == 23 = topLoop dynamic (calcOffsets [(runtimeIndex 1, 1), (14, 1)] !! 1)
               | otherwise = validDelta (off - 21)
         other = calcOffsets [(off, 1), (3, 1)]
         dynamic = calcOffsets [(1, 1), (off, 1)]
@@ -437,7 +446,7 @@ checkIndices = do
   expect 4 (paddedStart [3])
   expect 3 (selectedEnd [3, 5])
   allocaBytesAligned 28 4 $ \p -> do
-    forM_ [1..22] $ \off -> do
+    forM_ [1..23] $ \off -> do
       fillBytes p 0x5a 28
       let value = Guarded (fromIntegral off)
       gpokeByteOff p off value
