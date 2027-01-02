@@ -1,7 +1,7 @@
 {-# LANGUAGE DeriveGeneric, TypeFamilies #-}
 {-# OPTIONS_GHC -fplugin=Foreign.Storable.Generic.Plugin #-}
 {-# OPTIONS_GHC -fplugin-opt=Foreign.Storable.Generic.Plugin:-crash #-}
-module Counts (LastByte(..)) where
+module Counts (LastByte(..), LastOfPairs(..)) where
 
 import Data.Word (Word8)
 import Foreign.Storable.Generic (GStorable(..), Storable(..))
@@ -30,3 +30,19 @@ instance GStorable LastByte where
     LastByte <$> peekByteOff p (off + calcOffsets [(1, 1), (1, 1)] !! lastTag)
   gpokeByteOff p off (LastByte x) =
     pokeByteOff p (off + writeSlot) x
+
+-- Select the last byte in an array of two-byte records, one per tag.
+data Triple = One | Two | Three deriving Generic
+newtype LastOfPairs = LastOfPairs Word8 deriving (Eq, Show)
+
+{-# NOINLINE finalPairByte #-}
+finalPairByte :: Int
+finalPairByte = sumArity (undefined :: Rep Triple ()) * 2 - 1
+
+instance GStorable LastOfPairs where
+  gsizeOf _ = 6
+  galignment _ = 1
+  gpeekByteOff p off =
+    let slots = calcOffsets [(1, 1), (1, 1), (1, 1), (1, 1), (1, 1), (1, 1)]
+    in LastOfPairs <$> peekByteOff p (off + slots !! finalPairByte)
+  gpokeByteOff p off (LastOfPairs x) = pokeByteOff p (off + 5) x

@@ -887,11 +887,15 @@ inlinedArity (Case (Lit (LitInteger n _)) _ _ (Alt (DataAlt box) [_] path : _))
     -- can move arbitrary index code into that branch, so check the whole
     -- continuation before evaluating it, including any shared operands.
     countExpr (Var i) = isLocalId i || i == dataConWorkId intDataCon ||
-        fromModule "GHC.Integer.Type" ["wordToInteger", "integerToInt"] i ||
-        fromModule "GHC.Prim" [">=#", "tagToEnum#", "int2Word#", "-#", "+#"] i
+        fromModule "GHC.Integer.Type" ["wordToInteger", "integerToInt"] i
     countExpr Lit{} = True
     countExpr Type{} = True
-    countExpr (App a b) = countExpr a && countExpr b
+    -- Ask GHC about the complete primitive application. For example,
+    -- integer division may be safe when its divisor is a nonzero literal.
+    countExpr e@(App a b)
+        | (Var i, args) <- collectArgs e, isJust (isPrimOpId_maybe i)
+        = exprOkForSpeculation e && all countExpr args
+        | otherwise = countExpr a && countExpr b
     countExpr (Let (NonRec _ x) e) = countExpr x && countExpr e
     countExpr (Case (Var i) _ _ []) = fromModule "GHC.Natural" ["underflowError"] i
     countExpr (Case x _ _ alts) = countExpr x && and [countExpr e | Alt _ _ e <- alts]

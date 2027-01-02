@@ -8,7 +8,7 @@ module Main where
 import Control.Exception (ErrorCall, try)
 import Control.Monad (forM_, unless)
 #ifdef GSTORABLE_SUMTYPES
-import Counts (LastByte(..))
+import Counts (LastByte(..), LastOfPairs(..))
 #endif
 import Data.Functor.Identity (Identity(..))
 import Data.IORef
@@ -501,6 +501,10 @@ checkLocal =
     expect (0x5a :: Word8) =<< peekByteOff p off
     expect (77 :: Word8) =<< peekByteOff p (off + 1)
     expect (0x5a :: Word8) =<< peekByteOff p (off + 2)
+    fillBytes p 0x5a 32
+    checkRoundTrip p off (6, 1) (LastOfPairs 63)
+    forM_ [0, 1, 2, 3, 4, 6] $ \i -> expect (0x5a :: Word8) =<< peekByteOff p (off + i)
+    expect (63 :: Word8) =<< peekByteOff p (off + 5)
     let choices = [A 3, B (Field 0xabcdef01), C 7, D 76, E 42]
     forM_ (zip [0..] choices) $ \(tag, choice) -> do
       pokeByteOff p off choice
