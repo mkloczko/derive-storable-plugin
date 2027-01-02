@@ -9,7 +9,7 @@ Portability : GHC-only
 The core of compile and substitute optimisations.
 
 -}
-{-#LANGUAGE CPP#-}
+{-# LANGUAGE CPP, PatternSynonyms #-}
 module Foreign.Storable.Generic.Plugin.Internal.Compile
     (
     -- Compilation
@@ -29,12 +29,15 @@ module Foreign.Storable.Generic.Plugin.Internal.Compile
     , isLitOrGlobal
     , inScopeAll
     , isIndexer
+    , isLayoutCall
     , caseExprIndex
+    , indexInputs
     -- GStorable compilation-substitution
     , compileGStorableBind
     , lintBind
     , replaceIdsBind
     , compileGroups
+    , compileGroupsWithRoots
     )
 
 where
@@ -42,11 +45,25 @@ where
 import Prelude hiding ((<>))
 
 #if MIN_VERSION_GLASGOW_HASKELL(9,0,1,0)
+#if MIN_VERSION_GLASGOW_HASKELL(9,2,0,0)
+import GHC.Types.Tickish (GenTickish(ProfNote, HpcTick), tickishCounts)
+#else
+import GHC.Core (Tickish(ProfNote, HpcTick))
+import GHC.Plugins (tickishCounts)
+#endif
+import GHC.Types.CostCentre (CostCentre(NormalCC, cc_mod, cc_name))
+import GHC.Plugins (fsLit, collectArgsTicks, stripTicksTopE, stripTicksE, stripTicksT, exprOkForSpeculation)
+import GHC.Plugins (bindersOfBinds, flattenBinds, mkVarEnv, lookupVarEnv, extendVarSet,
+                    transCloVarSet, nonDetEltsUniqSet)
+import GHC.Plugins (collectArgs, exprType, nameModule_maybe, moduleName, moduleNameString,
+                     VarSet, isEmptyVarSet, emptyVarSet, unionVarSet, unionVarSets, elemVarSet, mkVarSet, intersectsVarSet)
 import GHC.Plugins (localiseId, setIdNotExported, mkEmptySubst, mkInScopeSet, exprFreeVars, extendVarSetList, substExpr)
+import GHC.Core.Opt.OccurAnal (occurAnalyseExpr)
 import GHC.Core (Bind(..),Expr(..), CoreExpr, CoreBind, CoreProgram, Alt(..), AltCon(..), isId, Unfolding(..))
 import GHC.Types.Literal (Literal(..))
-import GHC.Types.Id      (isLocalId, isGlobalId,setIdInfo, Id)
-import GHC.Types.Id.Info (IdInfo(..), setUnfoldingInfo, unfoldingInfo)
+import GHC.Builtin.PrimOps (PrimOp(IntSubOp))
+import GHC.Types.Id      (isPrimOpId_maybe, isDataConWorkId, isLocalId, isGlobalId, setIdInfo, Id)
+import GHC.Types.Id.Info (IdInfo(..), vanillaIdInfo, setUnfoldingInfo, unfoldingInfo)
 import GHC.Types.Var             (Var(..))
 import GHC.Types.Name            (getOccName,mkOccName,getSrcSpan)
 import GHC.Types.Name.Occurrence (OccName(..), occNameString)
@@ -70,7 +87,7 @@ import GHC.Core.Opt.Monad (CoreToDo(..))
 import GHC.Core.Lint (lintExpr)
 import GHC.Types.Basic (CompilerPhase(..), Boxity(..))
 import GHC.Core.Type
-import GHC.Core.TyCon (algTyConRhs, visibleDataCons)
+import GHC.Core.TyCon (TyCon, algTyConRhs, visibleDataCons)
 import GHC.Builtin.Types
 import GHC.Core.DataCon    (dataConWorkId,dataConOrigArgTys)
 import GHC.Core.Make       (mkWildValBinder)
@@ -78,13 +95,22 @@ import GHC.Utils.Outputable (cat, ppr, SDoc, showSDocUnsafe)
 import GHC.Utils.Outputable (Outputable(..),($$), ($+$), vcat, empty,text, (<>), (<+>), nest, int, comma)
 import GHC.Core.Opt.Monad (putMsg, putMsgS)
 import GHC.Builtin.Names  (buildIdKey, augmentIdKey)
-import GHC.Builtin.Types.Prim (intPrimTy)
+import GHC.Builtin.Types.Prim (addrPrimTyCon, intPrimTy, intPrimTyCon)
 #elif MIN_VERSION_GLASGOW_HASKELL(8,2,1,0)
+import CostCentre (CostCentre(NormalCC, cc_mod, cc_name))
+import CoreSyn (Tickish(ProfNote, HpcTick))
+import GhcPlugins (fsLit, collectArgsTicks, stripTicksTopE, stripTicksE, stripTicksT, tickishCounts, exprOkForSpeculation)
+import GhcPlugins (bindersOfBinds, flattenBinds, mkVarEnv, lookupVarEnv, extendVarSet,
+                    transCloVarSet, nonDetEltsUniqSet)
+import GhcPlugins (collectArgs, exprType, nameModule_maybe, moduleName, moduleNameString,
+                     VarSet, isEmptyVarSet, emptyVarSet, unionVarSet, unionVarSets, elemVarSet, mkVarSet, intersectsVarSet)
 import GhcPlugins (localiseId, setIdNotExported, mkEmptySubst, mkInScopeSet, exprFreeVars, extendVarSetList, substExpr)
+import OccurAnal (occurAnalyseExpr)
 import CoreSyn (Bind(..),Expr(..), CoreExpr, CoreBind, CoreProgram, Alt, AltCon(..), isId, Unfolding(..))
 import Literal (Literal(..))
-import Id  (isLocalId, isGlobalId,setIdInfo, Id)
-import IdInfo (IdInfo(..), setUnfoldingInfo)
+import PrimOp (PrimOp(IntSubOp))
+import Id  (isPrimOpId_maybe, isDataConWorkId, isLocalId, isGlobalId, setIdInfo, Id)
+import IdInfo (IdInfo(..), vanillaIdInfo, setUnfoldingInfo)
 import Var (Var(..))
 import Name (getOccName,mkOccName,getSrcSpan)
 import OccName (OccName(..), occNameString)
@@ -97,7 +123,7 @@ import CoreMonad (CoreM,CoreToDo(..), getHscEnv, getDynFlags)
 import CoreLint (lintExpr)
 import BasicTypes (CompilerPhase(..), Boxity(..))
 import Type (isAlgType, splitTyConApp_maybe)
-import TyCon (algTyConRhs, visibleDataCons)
+import TyCon (TyCon, algTyConRhs, visibleDataCons)
 import TysWiredIn
 import DataCon    (dataConWorkId,dataConOrigArgTys)
 import MkCore (mkWildValBinder)
@@ -105,7 +131,7 @@ import Outputable (cat, ppr, SDoc, showSDocUnsafe)
 import Outputable (Outputable(..),($$), ($+$), vcat, empty,text, (<>), (<+>), nest, int, comma)
 import CoreMonad (putMsg, putMsgS)
 import PrelNames (buildIdKey, augmentIdKey)
-import TysPrim (intPrimTy)
+import TysPrim (addrPrimTyCon, intPrimTy, intPrimTyCon)
 #endif
 
 
@@ -173,8 +199,21 @@ import Literal (LitNumType(..))
 import Unsafe.Coerce
 
 import Data.List
+#if !MIN_VERSION_GLASGOW_HASKELL(8,6,0,0)
+import Data.Int (Int32)
+#endif
 import Data.Maybe
+#if MIN_VERSION_GLASGOW_HASKELL(9,2,0,0)
+import GHC.Core.Map.Expr (emptyCoreMap, extendCoreMap, lookupCoreMap)
+#elif MIN_VERSION_GLASGOW_HASKELL(9,0,0,0)
+import GHC.Core.Map (emptyCoreMap, extendCoreMap, lookupCoreMap)
+#elif MIN_VERSION_GLASGOW_HASKELL(8,6,0,0)
+import CoreMap (emptyCoreMap, extendCoreMap, lookupCoreMap)
+#else
+import TrieMap (emptyCoreMap, extendCoreMap, lookupCoreMap)
+#endif
 import Data.Either
+import Data.IORef
 import Debug.Trace
 import Control.Monad.IO.Class
 import Control.Monad
@@ -191,6 +230,13 @@ import Foreign.Storable.Generic.Plugin.Internal.Types
 -- See 778c6adca2c995cd8a1b84394d4d5ca26b915dac
 type TyBinder = PiTyBinder
 type TyCoVarBinder = ForAllTyBinder
+#endif
+
+#if !MIN_VERSION_GLASGOW_HASKELL(9,2,0,0)
+-- Before GHC 9.2, case alternatives were tuples.
+pattern Alt :: AltCon -> [b] -> Expr b -> Alt b
+pattern Alt con bs rhs = (con, bs, rhs)
+{-# COMPLETE Alt #-}
 #endif
 
 ---------------------
@@ -213,10 +259,13 @@ compileExpr hsc_env expr src_span = do
 
 -- | Try to compile an expression. Perhaps return an error.
 tryCompileExpr :: Id -> CoreExpr -> CoreM (Either Error a)
-tryCompileExpr id core_expr  = do
+tryCompileExpr i e | not (closed e) =
+    return $ Left $ CompilationError (NonRec i e) [text "Expression has free local variables"]
+tryCompileExpr id core_expr = do
     hsc_env <- getHscEnv
-    e_compiled <- liftIO $ try $
-                    compileExpr hsc_env core_expr (getSrcSpan id) :: CoreM (Either SomeException a)
+    -- Force interpreted Int results inside the handler, before building Core.
+    e_compiled <- liftIO $ try (compileExpr hsc_env core_expr (getSrcSpan id) >>= evaluate)
+                    :: CoreM (Either SomeException a)
     case e_compiled of
         Left  se  -> return $ Left $ CompilationError (NonRec id core_expr) [stringToPpr $ show se]
         Right val-> return $ Right val
@@ -227,12 +276,15 @@ tryCompileExpr id core_expr  = do
 
 -- | A small helper - create an integer literal.
 intLiteral :: (Integral a) => a -> CoreExpr
+intLiteral = Lit . intLit . fromIntegral
+
+intLit :: Integer -> Literal
 #if   MIN_VERSION_GLASGOW_HASKELL(9,0,1,0)
-intLiteral i =  Lit $ LitNumber LitNumInt (fromIntegral i)
+intLit i = LitNumber LitNumInt i
 #elif MIN_VERSION_GLASGOW_HASKELL(8,6,0,0)
-intLiteral i =  Lit $ LitNumber LitNumInt (fromIntegral i) intPrimTy
+intLit i = LitNumber LitNumInt i intPrimTy
 #else
-intLiteral i = Lit $ MachInt $ fromIntegral i
+intLit = MachInt
 #endif
 
 -- | Create an expression of form: \x -> 16
@@ -247,58 +299,24 @@ intToExpr t i = Lam wild $ App fun arg
           wild= mkWildValBinder t
 #endif
 
--- | For gsizeOf and galignment - calculate the variables.
+-- | Newtype deriving can cast the whole method. Rebuild the cast
+-- around the lambda so the replacement still takes the newtype.
+-- Only interpret a closed Int, including any cast on the result.
 intSubstitution :: CoreBind -> CoreM (Either Error CoreBind)
-intSubstitution b@(Rec    _) = return $ Left $ CompilationNotSupported b
-#if MIN_VERSION_GLASGOW_HASKELL(8,8,1,0)
-#endif
--- For GSTORABLE_SUMTYPES
-intSubstitution b@(NonRec id (Lam l1 l@(Lam l2 e@(Lam l3 expr)))) = do
-    -- Get HscEnv
-    hsc_env     <- getHscEnv
-    -- Try the subtitution.
-    the_integer <- tryCompileExpr id expr :: CoreM (Either Error Int)
-    let m_t      = getGStorableType (varType id)
-    case m_t of
-        Just t ->  return $ NonRec id <$> (Lam l1 <$> (Lam l2 <$> (intToExpr t <$> the_integer)))
-        Nothing ->
-            return the_integer >> return $ Left $ CompilationError b [text "Type not found"]
--- Without GSTORABLE_SUMPTYPES
-intSubstitution b@(NonRec id (Lam l1 expr)) = do
-    -- Get HscEnv
-    hsc_env     <- getHscEnv
-    -- Try the subtitution.
-    the_integer <- tryCompileExpr id expr :: CoreM (Either Error Int)
-    let m_t      = getGStorableType (varType id)
-    case m_t of
-        Just t ->  return $ NonRec id <$> (intToExpr t <$> the_integer)
-        Nothing ->
-            return the_integer >> return $ Left $ CompilationError b [text "Type not found"]
--- For GHC <= 8.6.5
-intSubstitution b@(NonRec id e@(App expr g)) = case expr of
-     Lam _ (Lam _ (Lam _ e)) -> intSubstitution $ NonRec id expr
-     App e t                 -> do
-        subs <- intSubstitution $ NonRec id e
-        case subs of
-            Right (NonRec i (Lam l1 (Lam l2 e)) ) -> return (Right $ NonRec i e)
-            err                                   -> return err
-     _                       -> intSubstitutionWorker id expr
-intSubstitution b@(NonRec id (Case _ _ _ _)) = error $ "am case"
-intSubstitution b@(NonRec id (Let _ _)) = error $ "am let"
-intSubstitution b@(NonRec id e) = error $ showSDocUnsafe $ ppr e
+intSubstitution b@(NonRec i rhs) = go (NonRec i) rhs
+  where
+    go rebuild (Lam x e) = go (rebuild . Lam x) e
+    go rebuild (Tick t e) = go (rebuild . Tick t) e
+    go rebuild body | returns intTyCon body = do
+        result <- tryCompileExpr i body
+        return $ case result of
+            Right n -> Right (rebuild (boxedInt n))
+            Left (CompilationError _ err) -> Left (CompilationError b err)
+            Left err -> Left err
+    go rebuild (Cast e co) = go (rebuild . (`Cast` co)) e
+    go _ _ = return $ Left $ CompilationNotSupported b
+intSubstitution b = return $ Left $ CompilationNotSupported b
 
-intSubstitutionWorker id expr = do
-    -- Get HscEnv
-    hsc_env     <- getHscEnv
-    -- Try the subtitution.
-    the_integer <- tryCompileExpr id expr :: CoreM (Either Error Int)
-    -- Get the type.
-    let m_t      = getGStorableType (varType id)
-    case m_t of
-        Just t ->  return $ NonRec id <$> (intToExpr t <$> the_integer)
-        -- If the compilation error occured, first return it.
-        Nothing ->
-            return the_integer >> return $ Left $ CompilationError (NonRec id expr) [text "Type not found"]
 -----------------------
 -- peek substitution --
 -----------------------
@@ -317,26 +335,35 @@ offsetSubstitution b@(NonRec id expr) = do
                  -> Left $ CompilationError b [pprError Some err]
              a   -> a
 
-    return $ NonRec id <$> e_subs
+    return $ NonRec id <$> ne_subs
 
 
 -- | Scoped variables for optimising offsets.
 data OffsetScope = IntList Id CoreExpr
-                 | IntPrimVal  Id CoreExpr
+                 | IntPrimVal Id CoreExpr
+                 | IndexLoop Id CoreExpr
+                 | IndexString Id CoreExpr
+                 | IndexSelector Id CoreExpr
 
 -- | Get 'Id' from 'OffsetScope'
 getScopeId   :: OffsetScope -> Id
 getScopeId (IntList      id _) = id
 getScopeId (IntPrimVal   id _) = id
+getScopeId (IndexLoop    id _) = id
+getScopeId (IndexString  id _) = id
+getScopeId (IndexSelector id _) = id
 
 -- | Get 'CoreExpr' from 'OffsetScope'
 getScopeExpr :: OffsetScope -> CoreExpr
 getScopeExpr (IntList      _ expr) = expr
 getScopeExpr (IntPrimVal   _ expr) = expr
+getScopeExpr (IndexLoop    _ expr) = expr
+getScopeExpr (IndexString  _ expr) = expr
+getScopeExpr (IndexSelector _ expr) = expr
 
 instance Outputable OffsetScope where
-    ppr (IntList    id expr) = ppr id <+> ppr (getUnique id) <+> comma <+> ppr expr
-    ppr (IntPrimVal id expr) = ppr id <+> ppr (getUnique id) <+> comma <+> ppr expr
+    ppr entry = ppr i <+> ppr (getUnique i) <+> comma <+> ppr (getScopeExpr entry)
+      where i = getScopeId entry
 
 #if !MIN_VERSION_GLASGOW_HASKELL(9,2,0,0)
     pprPrec _ el = ppr el
@@ -382,195 +409,709 @@ isLitOrGlobal e@(Var id)
     = Just e
 isLitOrGlobal _ = Nothing
 
--- | Check whether the given CoreExpr is an id,
--- and if yes - substitute it.
+-- | Look up a previously resolved offset list or unboxed index operand.
 inScopeAll :: [OffsetScope] -> CoreExpr -> Maybe CoreExpr
-inScopeAll (el:rest) e@(Var v_id)
-    | id <- getScopeId el
-    -- Thought uniques will be unique inside.
-    , id == v_id
-    -- Check whether the types have the same name and id.
-    , getOccName (varName id) == getOccName (varName v_id)
-    = Just $ getScopeExpr el
-    | otherwise = inScopeAll rest e
-inScopeAll _  _ = Nothing
+inScopeAll scope e = case lookupScope scope e of
+    Just IndexLoop{} -> Nothing
+    Just IndexString{} -> Nothing
+    Just IndexSelector{} -> Nothing
+    item -> getScopeExpr <$> item
+
+lookupScope :: [OffsetScope] -> CoreExpr -> Maybe OffsetScope
+lookupScope scope (Var i) = find (matches . getScopeId) scope
+  where
+    matches v = v == i && getOccName (varName v) == getOccName (varName i)
+lookupScope _ _ = Nothing
 
 
--- | Is an "$w!!" identifier
-isIndexer :: Id
-          -> Bool
-isIndexer id = getOccName (varName id) == mkOccName N.varName "$w!!"
+-- | Both the boxed (!!) and its worker occur in optimised Core.
+-- Newer versions of base pass a call stack too.
+isIndexer :: Id -> Bool
+isIndexer = listFunction ["!!", "$w!!"]
 
--- | Try to create a compileable version of case expr body.
--- For !! @Int offsets val expressions.
+listFunction :: [String] -> Id -> Bool
+listFunction names i = any (\m -> fromModule m names i) ["GHC.List", "GHC.Internal.List"]
+
+-- Only recognise the layout helpers from derive-storable. In particular,
+-- an ordinary list called "offsets" need not even contain Ints.
+fromModule :: String -> [String] -> Id -> Bool
+fromModule modName names i =
+    occNameString (getOccName (varName i)) `elem` names &&
+    fmap (moduleNameString . moduleName) (nameModule_maybe (varName i))
+        == Just modName
+
+isLayoutHelper :: [String] -> Id -> Bool
+isLayoutHelper = fromModule "Foreign.Storable.Generic.Tools"
+
+-- Look through source and cost-centre annotations for matching. Keep the original
+-- Core for evaluation and fallback. Counting ticks are never floated.
+untick :: CoreExpr -> CoreExpr
+untick = stripTicksTopE (not . tickishCounts)
+
+-- GHC can float a layout out before inlining the last field method.
+isLayoutCall :: CoreExpr -> Bool
+isLayoutCall = layoutCall ["calcOffsets", "calcSize", "calcAlignment", "$wcalcSize", "$wcalcAlignment"]
+
+isOffsets :: CoreExpr -> Bool
+isOffsets = layoutCall ["calcOffsets"]
+
+layoutCall :: [String] -> CoreExpr -> Bool
+layoutCall names e
+    -- The simplifier can float the worker for zip around calcOffsets.
+    | Let _ body <- untick e = layoutCall names body
+    | App fun _ <- untick e, Var f <- untick fun = isLayoutHelper names f
+    | otherwise = False
+
+offsetList :: [OffsetScope] -> CoreExpr -> CoreExpr
+offsetList scope e
+    | Just (IntList _ list) <- lookupScope scope (untick e) = list
+    | otherwise = e
+
+-- A partial application of (!!) can end in the list itself. An
+-- oversaturated one can apply a selected reader to a pointer and an
+-- Int offset. Locate the first list argument after the optional stack.
+listArgument :: CoreExpr -> Bool
+listArgument (Type _) = False
+listArgument (Coercion _) = False
+listArgument e = case splitTyConApp_maybe (exprType e) of
+    Just (tc, [_]) -> tc == listTyCon
+    _ -> False
+
+-- See Note [Offset substitution]. replaceIds brings a floated loop back
+-- into the expression as a local recursive binding.
+indexer :: CoreExpr -> Maybe Id
+indexer f = case collectArgs (stripTicksE (not . tickishCounts) f) of
+    (Var i, args) | isIndexer i, not (any listArgument args) -> Just i
+    (Let (Rec [(loop, body)]) (Var result), [])
+        | loop == result, indexLoop indexError loop body -> Just loop
+    _ -> Nothing
+
+-- The empty-list error may have floated out of an indexing loop.
+-- Recognise the recursion alone when protecting a dynamic index, but
+-- require the exact error path as well before evaluating a lookup.
+indexLoop :: (Id -> CoreExpr -> Bool) -> Id -> CoreExpr -> Bool
+indexLoop onNil loop (Lam xs (Lam ix (Case (Var arg) _ _ alts)))
+    | xs == arg
+    , [Alt (DataAlt nil) [] onEmpty, Alt (DataAlt cons) [y, ys] step] <- alts
+    , nil == nilDataCon, cons == consDataCon
+    = onNil ix onEmpty && indexStep loop ix y ys step
+indexLoop _ _ _ = False
+
+-- Some versions of base apply a lambda that discards the index.
+-- A traversal with another (!!) in its fallback also mentions tooLarge.
+-- Only accept the error call itself.
+indexError :: Id -> CoreExpr -> Bool
+indexError ix (App (Lam _ e) (Var i)) | i == ix = indexError ix e
+indexError _ e = case collectArgs e of
+    (Var f, _) -> listFunction ["tooLarge", "$wtooLarge"] f
+    _ -> False
+
+-- Merely mentioning the head, tail and index also matches user-defined
+-- traversals. (!!) returns the head at zero and decrements on the tail.
+indexStep :: Id -> Id -> Id -> Id -> CoreExpr -> Bool
+indexStep loop ix y ys e
+    | Case (Var arg) _ _ [Alt (DataAlt box) [raw] body] <- e
+    , arg == ix, box == intDataCon = step raw body
+    | otherwise = step ix e
+  where
+    step i (Case (Var v) b _ [Alt DEFAULT [] recurse, Alt (LitAlt n) [] (Var r)])
+        | v == i, n == intLit 0, r == y
+        , App (App (Var self) (Var rest)) arg <- recurse, self == loop, rest == ys
+        , App (App (Var sub) (Var j)) (Lit one) <- unbox arg
+        , Just IntSubOp <- isPrimOpId_maybe sub
+        = (j == i || j == b) && one == intLit 1
+    step _ _ = False
+
+    unbox (App (Var box) x) | box == dataConWorkId intDataCon = x
+    unbox x = x
+
+closed :: CoreExpr -> Bool
+closed = isEmptyVarSet . exprFreeVars
+
+-- Expand type synonyms such as Alignment before checking the result.
+returns :: TyCon -> CoreExpr -> Bool
+returns _ Type{} = False
+returns _ Coercion{} = False
+returns tc e = case splitTyConApp_maybe (exprType e) of
+    Just (t, []) -> tc == t
+    _ -> False
+
+-- | Rebuild a closed, boxed Int lookup. Keep all original arguments,
+-- including the call stack if present. Substitute known index operands.
 caseExprIndex :: [OffsetScope] -> CoreExpr -> Maybe CoreExpr
-caseExprIndex scope expr
-    -- A long list of what needs to be inside the expression.
-    | App beg lit <- expr
-    -- Substitute or leave the literal be. Otherwise cancel.
-    , Just lit_expr <- inScopeAll scope lit <|> isLitOrGlobal lit
-    , App beg2 offsets <- beg
-    -- Substitute or leave the offsets list free.
-    , Just list_expr <- inScopeAll scope offsets <|> Just offsets
-    , App ix_var t_int <- beg2
-    -- Get to the !! var.
-    , Var ix_id    <- ix_var
-    -- Check whether types are ok.
-    , Type intt <- t_int
-    , isIntType intt
-    , isIndexer ix_id
-    -- New expression.
-    = Just $ App (App (App ix_var t_int) list_expr) lit_expr
+caseExprIndex scope e = do
+    parts <- lookupParts scope e
+    snd <$> offsetLookup scope parts
+
+-- An inlined indexing loop may still be a join point. Match its call
+-- inside the letrec and keep the jump saturated and in tail position.
+type LookupParts = (Id, CoreExpr, CoreExpr, CoreExpr -> CoreExpr)
+
+lookupParts :: [OffsetScope] -> CoreExpr -> Maybe LookupParts
+lookupParts scope (Let b@(Rec [_]) call) = lookupParts (loopScope b scope) (untick call)
+lookupParts scope (App fun ix)
+    | App f offsets <- untick fun
+    , let wrap = case lookupScope scope (untick f) of
+              Just (IndexLoop v rhs) -> Let (Rec [(v, rhs)])
+              _ -> id
+    , listArgument offsets
+    , Just i <- indexer (wrap f)
+    , let list = offsetList scope offsets
+    = Just (i, list, ix, wrap . App (App f list))
+lookupParts _ _ = Nothing
+
+offsetLookup :: [OffsetScope] -> LookupParts -> Maybe (Id, CoreExpr)
+offsetLookup scope (i, list, ix, rebuild) = do
+    -- Recognise the lookup before checking its list. Even if a tick
+    -- hides calcOffsets, descending into its index could force it.
+    guard (isOffsets list)
+    let index = indexOperand scope ix
+        raw = rebuild index
+        -- A profiled inlined (!!) loop can refer to locally bound
+        -- string literals in its error call stack. Close the copy
+        -- given to the interpreter without changing the runtime scope.
+        free = exprFreeVars raw
+        call = foldr Let raw [NonRec v l | IndexString v l <- scope, v `elemVarSet` free]
+    -- Reject an opaque index before forcing the expanded call to scan
+    -- its free variables. It can refer to a large shared calculation.
+    guard (exprOkForSpeculation index || (profiledIndex index && not (hasCoverage list)))
+    guard (stableIndex index)
+    guard (closed call && returns intTyCon call)
+    return (i, call)
+
+-- Speculation only tells us it is safe to evaluate an expression.
+-- Even a closed, already evaluated Int can depend on the address of a
+-- string in the executable. Check the index independently of the
+-- indexer's error call stack, which can legitimately contain strings.
+-- Local operands have their definitions in the closed expression.
+-- Only trust imported values that are known constants or count helpers.
+stableIndex :: CoreExpr -> Bool
+stableIndex e@Lit{} = not (returns addrPrimTyCon e)
+stableIndex e@(Var i)
+    | returns addrPrimTyCon e = False
+    | isLocalId i || isDataConWorkId i || isJust (isPrimOpId_maybe i) = True
+    | fromModule "Foreign.Storable.Generic.Tools.TypeFuns"
+        ["noFields", "$wnoFields", "sumArity", "$wsumArity"] i = True
+#if !MIN_VERSION_GLASGOW_HASKELL(8,6,0,0)
+    | fromModule "GHC.Integer.Type" ["wordToInteger", "integerToInt"] i ||
+        fromModule "GHC.Natural" ["underflowError"] i = True
+#endif
+    | CoreUnfolding{uf_tmpl = tmpl} <- unfoldingInfo (idInfo i)
+    , App (Var box) (Lit _) <- untick tmpl = box == dataConWorkId intDataCon
+    | otherwise = False
+stableIndex (App a b) = stableIndex a && stableIndex b
+stableIndex (Let b e) = all stableIndex (getExprsBind b) && stableIndex e
+stableIndex (Case e _ _ alts) =
+    stableIndex e && and [stableIndex rhs | Alt _ _ rhs <- alts]
+stableIndex (Lam _ e) = stableIndex e
+stableIndex (Cast e _) = stableIndex e
+stableIndex (Tick _ e) = stableIndex e
+stableIndex _ = True
+
+-- A shared index can depend on an already unboxed field count.
+indexOperand :: [OffsetScope] -> CoreExpr -> CoreExpr
+indexOperand scope = operand
+  where
+    operand (App a b) = App (operand a) (operand b)
+    operand (Tick t x) = Tick t (operand x)
+    operand x = fromMaybe x (inScopeAll scope x)
+
+-- A floated list loop can enclose a case or another lookup. Keep its
+-- binding available to close just the saturated call for evaluation.
+loopScope :: CoreBind -> [OffsetScope] -> [OffsetScope]
+loopScope (Rec [(i, rhs)]) scope
+    | indexLoop (\_ _ -> True) i (stripTicksE (const True) rhs) = IndexLoop i rhs : scope
+loopScope _ scope = scope
+
+intOperand :: CoreExpr -> Bool
+intOperand e = returns intTyCon e || returns intPrimTyCon e
+
+-- Older simplifiers can float a comparison on an index separately
+-- from both the index and its use.
+indexDependency :: CoreExpr -> Bool
+indexDependency e = intOperand e || returns boolTyCon e
+
+-- | Collect possible inputs to a list index, including local bindings.
+-- GHC 8.2 and 8.4 leave some field counts as boxed Ints. Only consider
+-- unboxings whose results are actually used as indices in offset lookups.
+indexInputs :: [OffsetScope] -> CoreExpr -> VarSet
+indexInputs scope = fst . indexInfo scope
+
+selector :: [OffsetScope] -> CoreExpr -> Bool
+selector scope = snd . indexInfo scope
+
+-- Case-of-case can turn a conditional index into a choice between
+-- lookups, possibly followed by unboxing the selected offset. If the
+-- index is the same in every branch, the condition only selects a
+-- list. An offset used in that condition can still be folded. If only
+-- some branches perform a lookup, the condition can be its index guard.
+choosesIndex :: [OffsetScope] -> VarSet -> [Alt Id] -> Bool
+choosesIndex scope inputs alts@(_:_:_) = case map lookupBranch alts of
+    Just (ix, table, local) : rest ->
+        let first = extendCoreMap emptyCoreMap ix ()
+            differs (i, t, bound) = bound || t /= table || isNothing (lookupCoreMap first i)
+        in local || any (maybe True differs) rest
+    rest -> any isJust rest
+  where
+    lookupBranch (Alt _ xs rhs) = do
+        (ix, nested) <- lookupResult (stripTicksE (const True) rhs)
+        -- Alternatives may reuse uniques for distinct binders.
+        let (key, table) = fromMaybe (ix, Nothing) (tableIndex ix)
+        return (key, table, nested || dependsOn xs ix)
+
+    dependsOn xs ix = any (`elemVarSet` free) xs
+      where free = exprFreeVars ix
+
+    -- Compare only the bindings needed by the index. A branch can
+    -- unpack a tag just to build the list. Retain an earlier lookup
+    -- as well, since it can have a different index of its own.
+    lookupResult e
+        | Just (_, _, ix, _) <- lookupParts scope e = Just (literal ix, False)
+    -- A join point can take the chosen index into a shared lookup.
+    lookupResult (App f ix)
+        | Just IndexSelector{} <- lookupScope scope f, intOperand ix = Just (literal ix, False)
+    lookupResult (Cast e _) = lookupResult e
+    lookupResult (Let b e) = do
+        (ix, nested) <- lookupResult e
+        let key | dependsOn (bindersOfBinds [b]) ix = Let b ix
+                | otherwise = ix
+        return (key, nested)
+    lookupResult (Case e b _ [Alt c xs rhs])
+        | Just (ix, nested) <- lookupResult rhs =
+            let key | dependsOn (b : xs) ix || isJust (lookupResult e) =
+                        Case e b (exprType ix) [Alt c xs ix]
+                    | otherwise = ix
+            in Just (key, nested)
+    lookupResult (Case e b _ branches) = do
+        (ix, nested) <- lookupResult e
+        -- An inlined indexing loop can be behind a sign check. The
+        -- first operands can agree while the result supplies a
+        -- different index in each branch.
+        let used (Alt _ xs _) = any (`elemVarSet` inputs) (b : xs)
+        return (ix, nested || any used branches)
+    lookupResult _ = Nothing
+
+    -- In xs !! (table !! i), GHC can float out separate copies of
+    -- an identical literal table. Compare the entries and the index,
+    -- keeping the call stacks on the original lookups. The worker
+    -- version unboxes the inner result first.
+    tableIndex (Case e _ _ [Alt (DataAlt box) [x] (Var v)])
+        | box == intDataCon, x == v = tableIndex e
+    tableIndex (Case e b _ [Alt c xs rhs]) = do
+        (ix, t) <- tableIndex rhs
+        return (Case e b (exprType ix) [Alt c xs ix], t)
+    tableIndex (Let b e) = do
+        (ix, t) <- tableIndex e
+        return (Let b ix, t)
+    tableIndex e = do
+        (i, xs, ix, _) <- lookupParts scope e
+        guard (isIndexer i)
+        ns <- entries emptyVarSet xs
+        return (literal ix, Just ns)
+
+    entries seen (Var i)
+        | not (i `elemVarSet` seen)
+        , CoreUnfolding{uf_tmpl = e} <- unfoldingInfo (idInfo i)
+        = entries (extendVarSet seen i) (stripTicksE (const True) e)
+    entries seen xs = case collectArgs xs of
+        (Var nil, [Type _]) | nil == dataConWorkId nilDataCon -> Just []
+        (Var cons, [Type _, x, rest])
+            | cons == dataConWorkId consDataCon
+            , App (Var box) (Lit n) <- literal x
+            , box == dataConWorkId intDataCon -> (n :) <$> entries seen rest
+        _ -> Nothing
+
+    -- Separate branches can refer to distinct floated copies of I# n.
+    literal (Var i)
+        | CoreUnfolding{uf_tmpl = e} <- unfoldingInfo (idInfo i)
+        , arg@(App (Var box) (Lit _)) <- stripTicksE (const True) e
+        , box == dataConWorkId intDataCon = arg
+    literal e = e
+choosesIndex _ _ _ = False
+
+-- A tag read from memory is already a runtime value. Its address and
+-- the state token sequencing earlier reads are not index calculations.
+-- Other IO actions, including evaluate, can compute the index itself.
+readsFromAddress :: CoreExpr -> Bool
+readsFromAddress e
+    | (Var f, _, _) <- collectArgsTicks (const True) e, isJust (isPrimOpId_maybe f)
+    = let name = occNameString (getOccName (varName f))
+      in "read" `isPrefixOf` name && "OffAddr#" `isSuffixOf` name
+    | otherwise = False
+
+-- Collect both the index dependencies and whether the expression is a
+-- selector in one traversal. A lambda can be a selector if its argument
+-- is used as an index. Rescanning its body to decide this at every let
+-- or application would visit nested functions exponentially often.
+indexInfo :: [OffsetScope] -> CoreExpr -> (VarSet, Bool)
+indexInfo scope = collect
+  where
+    inputs = fst . collect
+    -- Visit the same list argument as the rewriter. A nested index can
+    -- have an argument unboxed outside its own lookup.
+    collect e
+        | Just (_, list, ix, _) <- lookupParts scope e
+        = let uses = exprFreeVars ix
+          in (if isOffsets list then uses else uses `unionVarSet` inputs list, False)
+    collect e@(Var i) = (emptyVarSet, isIndexer i || local)
+      where
+        local = case lookupScope scope e of
+            Just IndexSelector{} -> True
+            Just IndexLoop{} -> True
+            _ -> False
+    collect (App a b) = (fun `unionVarSet` arg, section)
+      where
+        (fun, selects) = collect a
+        (deps, argumentSelects) = collect b
+        arg | intOperand b && selects = exprFreeVars b
+            | otherwise = deps
+        -- A higher-order helper can receive a selector first and
+        -- supply its index in the next argument.
+        section = case b of
+            Type{} -> selects
+            Coercion{} -> selects
+            _ | listArgument b -> selects || isJust (indexer a)
+              | otherwise -> argumentSelects || (selects && isJust (indexer a))
+    collect (Cast e _) = collect e
+    collect (Tick _ e) = collect e
+    collect (Lam i body) = (uses, section)
+      where
+        (uses, result) = collect body
+        section | not (isId i) || listArgument (Var i) = result
+                | otherwise = intOperand (Var i) && i `elemVarSet` uses
+    -- Older GHCs can share an index such as count# -# 1# in a let.
+    collect (Let (NonRec i rhs) e)
+        | isOffsets rhs = indexInfo (IntList i rhs : scope) e
+        | otherwise = (unionVarSets [deps, uses, shared], result)
+      where
+        (deps, section) = collect rhs
+        (uses, result) | section = indexInfo (IndexSelector i rhs : scope) e
+                       | otherwise = collect e
+        shared | i `elemVarSet` uses, indexDependency rhs = exprFreeVars rhs
+               | otherwise = emptyVarSet
+    collect (Let b e) = (unionVarSets (uses : map inputs (getExprsBind b)), result)
+      where (uses, result) = indexInfo (loopScope b scope) e
+    -- GHC can float out the negative guard of a shared index and
+    -- unbox it again at the actual lookup. Follow the dependency
+    -- through the case so the guard cannot force it on its own.
+    collect (Case e b _ alts) = (unionVarSets [inputs e, condition, branches], False)
+      where
+        branches = unionVarSets (map branch alts)
+        condition | choosesIndex scope branches alts = exprFreeVars e
+                  | otherwise = emptyVarSet
+        branch (Alt _ xs rhs)
+            | any (`elemVarSet` uses) (b : xs), not (readsFromAddress e) = uses `unionVarSet` exprFreeVars e
+            | otherwise = uses
+          where uses = inputs rhs
+    collect _ = (emptyVarSet, False)
+
+-- A handwritten method can also use calcAlignment to select a field.
+-- Restrict payload folds to lists from the instance layouts. Matching
+-- modulo binder names also covers copies made by the simplifier.
+knownAlignments :: [CoreExpr] -> CoreExpr -> Bool
+knownAlignments layouts = known
+  where
+    known xs = isJust (lookupCoreMap table (stripTicksE (const True) xs))
+    table = foldl' record emptyCoreMap (map (stripTicksE (const True)) layouts)
+    record m (App a b)
+        | Var f <- a, isLayoutHelper ["calcAlignment", "$wcalcAlignment"] f
+        = record (extendCoreMap m b ()) b
+        | otherwise = record (record m a) b
+    record m (Lam _ x) = record m x
+    record m (Cast x _) = record m x
+    record m (Let b x) = foldl' record m (x : getExprsBind b)
+    record m (Case x _ _ alts) = foldl' record (record m x) [rhs | Alt _ _ rhs <- alts]
+    record m _ = m
+
+-- Sums need the payload alignment and the number of tags in each
+-- subtree. Some compilers expose the Int# workers. Box their results
+-- before passing them to the interpreter and put an Int# back in Core.
+payloadLayout :: (CoreExpr -> Bool) -> CoreExpr -> Maybe (Id, CoreExpr, Int -> CoreExpr)
+#if !MIN_VERSION_GLASGOW_HASKELL(8,6,0,0)
+-- A profiled specialisation can abstract over the representation's
+-- unused parameter p. The old worker has type
+-- forall f p. KnownNat (SumArity f) => Int#. Instantiate only p for
+-- the interpreter and still require a closed dictionary.
+payloadLayout _ e@(App (App (App (Var f) t@(Type _)) (Type _)) dict)
+    | fromModule "Foreign.Storable.Generic.Tools.TypeFuns" ["$wsumArity"] f
+    , returns intPrimTyCon e
+    , let call = App (App (App (Var f) t) (Type intTy)) dict
+    , closed call
+    = Just (f, App (Var (dataConWorkId intDataCon)) call, intLiteral)
+#endif
+payloadLayout known e
+    | (Var f, args, _) <- collectArgsTicks (not . tickishCounts) e
+    , (isLayoutHelper ["calcAlignment", "$wcalcAlignment"] f && any known args) ||
+        fromModule "Foreign.Storable.Generic.Tools.TypeFuns" ["sumArity", "$wsumArity"] f
+    , closed e
+    = case splitTyConApp_maybe (exprType e) of
+        Just (tc, [])
+            | tc == intTyCon -> Just (f, e, boxedInt)
+            | tc == intPrimTyCon ->
+                Just (f, App (Var (dataConWorkId intDataCon)) e, intLiteral)
+        _ -> Nothing
     | otherwise = Nothing
 
+-- A closed index can still diverge in an untaken branch. Check both the
+-- final operand and any expression unboxed to compute it. GHC 8.2 and
+-- 8.4 can leave boxed field and constructor counts from KnownNat workers.
+safeIndexInput :: CoreExpr -> Bool
+#if !MIN_VERSION_GLASGOW_HASKELL(8,6,0,0)
+-- A lookup can combine several field counts or subtract from a
+-- constructor count to select the last entry.
+safeIndexInput (Tick t e) | not (tickishCounts t) = safeIndexInput e
+safeIndexInput (Case arg _ _ [Alt (DataAlt box) [_] e])
+    | box == intDataCon = safeIndexInput arg && safeIndexInput e
+safeIndexInput (Case arg _ _ [Alt DEFAULT [] e])
+    | countWorker arg = safeIndexInput e
+#endif
+safeIndexInput e = safeIndex e
+
+#if !MIN_VERSION_GLASGOW_HASKELL(8,6,0,0)
+countWorker :: CoreExpr -> Bool
+countWorker arg
+    | (Var f, _) <- collectArgs (untick arg) =
+        fromModule "Foreign.Storable.Generic.Tools.TypeFuns" ["$wnoFields", "$wsumArity"] f
+    | otherwise = False
+#endif
+
+-- Profiling can leave a field or constructor count cost centre
+-- on a literal or a boxed subtraction. Keep other ticks, including
+-- HPC counters, on the ordinary path.
+isCountCentre :: CostCentre -> Bool
+isCountCentre cc@NormalCC{} =
+    cc_name cc `elem` [fsLit "noFields", fsLit "sumArity"] &&
+    moduleNameString (moduleName (cc_mod cc)) == "Foreign.Storable.Generic.Tools.TypeFuns"
+isCountCentre _ = False
+
+profiledCount :: CoreExpr -> Maybe CoreExpr
+profiledCount e
+    | Tick (ProfNote cc _ _) arg <- untick e, isCountCentre cc = Just (untick arg)
+    | otherwise = Nothing
+
+hasCoverage :: CoreExpr -> Bool
+hasCoverage = not . null . stripTicksT coverage
+  where
+    coverage HpcTick{} = True
+    coverage _ = False
+
+hasCount :: CoreExpr -> Bool
+hasCount = not . null . stripTicksT countTick
+  where
+    countTick (ProfNote cc _ _) = isCountCentre cc
+    countTick _ = False
+
+safeIndex :: CoreExpr -> Bool
+safeIndex e = exprOkForSpeculation e || profiledIndex e
+
+profiledIndex :: CoreExpr -> Bool
+profiledIndex = profiled . untick
+  where
+    profiled (Case arg _ _ [Alt DEFAULT [] body])
+        | Just (Lit _) <- profiledCount arg = safeIndex body
+    profiled (Case arg _ _ [Alt (DataAlt box) [_] body])
+        | box == intDataCon = profiled (untick arg) && safeIndex body
+    profiled arg
+        | Just (App (Var box) n) <- profiledCount arg
+        , box == dataConWorkId intDataCon = exprOkForSpeculation n
+        | otherwise = False
+
+-- GHC 8.2 and 8.4 may inline a sum subtree's KnownNat conversion.
+-- Look for the Integer -> Natural -> Int conversion of a literal.
+-- It can also occur under a subtraction of two constructor counts.
+inlinedArity :: CoreExpr -> Bool
+#if !MIN_VERSION_GLASGOW_HASKELL(8,6,0,0)
+inlinedArity (Tick t e) | not (tickishCounts t) = inlinedArity e
+inlinedArity (Case (Lit (LitInteger n _)) _ _ alts)
+    | n >= 0, n <= toInteger (maxBound :: Int32)
+    , [path] <- [p | Alt (DataAlt box) [_] p <- alts
+                   , fromModule "GHC.Integer.Type" ["S#"] (dataConWorkId box)]
+    = let body = stripTicksE countTick path
+          uses name = any (fromModule "GHC.Integer.Type" [name]) (getIdsExpr body)
+      in uses "wordToInteger" && uses "integerToInt" && countExpr body
+  where
+    countTick (ProfNote cc _ _) = isCountCentre cc
+    countTick t = not (tickishCounts t)
+
+    -- Only S# is reachable for a small nonnegative literal. Case-of-case
+    -- can move arbitrary index code into that branch, so check the whole
+    -- continuation before evaluating it, including any shared operands.
+    countExpr (Var i) = isLocalId i || i == dataConWorkId intDataCon ||
+        fromModule "GHC.Integer.Type" ["wordToInteger", "integerToInt"] i
+    countExpr Lit{} = True
+    countExpr Type{} = True
+    -- Ask GHC about the complete primitive application. For example,
+    -- integer division may be safe when its divisor is a nonzero literal.
+    countExpr e@(App a b)
+        | (Var i, args) <- collectArgs e, isJust (isPrimOpId_maybe i)
+        = exprOkForSpeculation e && all countExpr args
+        | otherwise = countExpr a && countExpr b
+    countExpr (Let (NonRec _ x) e) = countExpr x && countExpr e
+    countExpr (Case (Var i) _ _ []) = fromModule "GHC.Natural" ["underflowError"] i
+    countExpr (Case x _ _ alts) = countExpr x && and [countExpr e | Alt _ _ e <- alts]
+    countExpr _ = False
+-- A sum tag can guard two lookups whose indices become identical
+-- after expanding floated field counts. Recognise the boxed arity
+-- directly, independently of whether it is still an index input.
+inlinedArity (Case arg b _ [Alt DEFAULT [] e])
+    | (Var f, _) <- collectArgs arg
+    , fromModule "Foreign.Storable.Generic.Tools.TypeFuns" ["$wsumArity"] f
+    = case untick e of
+        App (Var box) (Var v) -> box == dataConWorkId intDataCon && v == b
+        _ -> inlinedArity e
+#endif
+inlinedArity _ = False
+
+boxedInt :: Int -> CoreExpr
+boxedInt = App (Var (dataConWorkId intDataCon)) . intLiteral
 
 {- Note [Offset substitution]
- - ~~~~~~~~~~~~~~~~~~~~~~~~~~
- -
- - We would like for gpeekByteOff and gpokeByteOff methods to work as fast as
- - handwritten versions. This depends on whether the field's offsets are known
- - at compile time or not.
- -
- - To have offsets at compile time we have look for certain expressions to pop up.
- - We need to compile them, and later translate them back to Core expressions.
- - This approach relies on compiler optimisations of GStorable internals,
- - like inlining gpeekByteOff' methods and not inlining the calcOffsets functions.
- - If these optimisations do not happen, a compilation error might occur.
- - If not, the resulting method might be not as fast as handwritten one.
- -
- -
- - We expect to deal with the following expressions:
- -
- -
- - 1) let offsets = ... :: [Int] in expr
- -
- - Here we compile the offsets and put them for later use in expr.
- -
- -
- - 2) case $w!! @Int offsets 0# of _ I# x -> alt_expr
- - or case $w!! @Int ...     0# of _ I# x -> alt_expr
- -
- - Here we substitute the offsets if we can, and then we compile the
- - evaluated expression to later replace 'x' occurences in alt_expr.
- -
- -
- -}
+   Inlining the generic methods turns each access into a lookup in the
+   result of calcOffsets. Depending on base, (!!) survives as a boxed
+   function or worker with or without a call stack, or as a local loop.
+
+   Evaluate the original lookup, so the indexer's implementation and
+   any dictionary arguments stay intact. Only closed expressions of type
+   Int may be compiled as Int. Keep the case binders in scope and let
+   GHC simplify the case of the known constructor.
+-}
 
 -- | Substitute the offsets in a tree.
--- All top-level local ids should be alread in place.
--- Now try to compile selected expressions (See note [Offset substitution])
 offsetSubstitutionTree :: [OffsetScope] -> CoreExpr -> CoreM (Either Error CoreExpr)
--- Literal. Return it.
-offsetSubstitutionTree scope e@(Lit  _  )    = return $ Right e
--- Do substitutions for both left and right side of an application.
-offsetSubstitutionTree scope e@(App  e1  e2) = do
-    subs1 <- offsetSubstitutionTree scope e1
-    subs2 <- offsetSubstitutionTree scope e2
-    return $ App <$> subs1 <*> subs2
--- Do substitution for the expressions in Cast
-offsetSubstitutionTree scope e@(Cast expr c) = do
-    subs <- offsetSubstitutionTree scope expr
-    return $ Cast <$> subs <*> pure c
--- Do substitution for the expressions in Tick
-offsetSubstitutionTree scope e@(Tick t expr) = do
-    subs <- offsetSubstitutionTree scope expr
-    return $ Tick t <$> subs
--- Leave types alone.
-offsetSubstitutionTree scope e@(Type _  )    = return $ Right e
--- And coercions too.
-offsetSubstitutionTree scope e@(Coercion _)    = return $ Right e
--- Do substitutions for the lambda body.
-offsetSubstitutionTree scope e@(Lam  b expr) = do
-    subs <- offsetSubstitutionTree scope expr
-    return $ Lam b <$> subs
--- Other substitutions: For Case, Let, and Var.
-offsetSubstitutionTree scope expr
-    -- Parse let offsets = ... in ... expressions.
-    -- Compile offsets and put it in scope for further substitution.
-    | Let    offset_bind in_expr     <- expr
-    , NonRec offset_id   offset_expr <- offset_bind
-    , isOffsetsId offset_id
-    = do
-      e_new_s <- exprToIntList offset_id offset_expr
-      case e_new_s of
-          Left err       -> return $ Left err
-          Right int_list -> offsetSubstitutionTree (int_list:scope) in_expr
-    -- Normal let bindings
-    | Let bind in_expr <- expr
-    = do
-      subs <- offsetSubstitutionTree scope in_expr
-      -- Substitution for the bindings
-      let sub_idexpr (id,e) = do
-              inner_subs <- offsetSubstitutionTree scope e
-              return $ (,) id <$> inner_subs
-          sub_bind (NonRec id e) = do
-              inner_subs <- offsetSubstitutionTree scope e
-              return $ NonRec id <$> inner_subs
-          sub_bind (Rec bs) = do
-              inner_subs <- mapM sub_idexpr bs
-              case lefts inner_subs of
-                  []      -> return $ Right $ Rec (rights inner_subs)
-                  (err:_) -> return $ Left err
-      bind_subs <- sub_bind bind
-      --
-      return $ Let <$> bind_subs <*> subs
-    -- Parse case expr of _ I# x# -> ... expressions.
-    -- Compile case_expr and put it in scope as x#
-    -- case_expr is of format $w!! @Int offsets 0#
-    | Case case_expr _ _ [alt0] <- expr
-#if MIN_VERSION_GLASGOW_HASKELL(9,2,0,0)
-    , (Alt (DataAlt i_prim_con) [x_id] alt_expr) <- alt0
-#else
-    , (DataAlt i_prim_con, [x_id], alt_expr) <- alt0
-#endif
-    , i_prim_con == intDataCon
-    , Just new_case_expr <- caseExprIndex scope case_expr
-    = do
-      e_new_s <- exprToIntVal x_id new_case_expr
-      case e_new_s of
-          Left err       -> return $ Left err
-          Right int_val  -> offsetSubstitutionTree (int_val:scope) alt_expr
+offsetSubstitutionTree initial root = Right <$> rewriteOffsets (const False) id (const (return ())) (return ()) initial root
 
-    -- Normal case expressions.
-    | Case case_expr cb t alts <- expr
-    = do
-#if MIN_VERSION_GLASGOW_HASKELL(9,2,0,0)
-        let mkAlt = Alt
-#else
-        let mkAlt = (,,)
-#endif
+-- Only the interpreter needs a closed expression. Install edits in the
+-- original tree, keeping references to shared top-level definitions.
+-- Visit floated helpers in their own bindings, even when GHC has floated
+-- an entire lookup or the worker of a method out of the method body.
+rewriteOffsets :: (CoreExpr -> Bool) -> (CoreExpr -> CoreExpr) -> (Id -> CoreM ()) -> CoreM ()
+               -> [OffsetScope] -> CoreExpr -> CoreM CoreExpr
+rewriteOffsets known expand visitHelper changed initial root = go initial root
+  where
+    -- Scan each helper at its definition. Expanding shared helpers here
+    -- would duplicate a whole subtree at each call. Look through ticks
+    -- for dependencies, since an HPC tick can hide a dynamic lookup.
+    inputs = indexInputs initial (stripTicksE (const True) root)
+    covered = hasCoverage root
 
-        e_new_alts <- flip mapM alts $
-#if MIN_VERSION_GLASGOW_HASKELL(9,2,0,0)
-          \(Alt a args a_expr) ->
-#else
-          \(a, args, a_expr) ->
+    go :: [OffsetScope] -> CoreExpr -> CoreM CoreExpr
+    go _ e@(Var i) = do
+        when (isLocalId i) (visitHelper i)
+        pure (fromMaybe e (inScopeAll initial e))
+    go scope e
+        | Just parts@(_, list, _, _) <- lookupParts scope (expand e) =
+            case offsetLookup scope parts of
+                Just (i, call) -> foldInt e i call boxedInt
+                Nothing | isOffsets (stripTicksTopE (const True) list) -> pure e
+                        | otherwise -> visitList scope e
+    go scope e@(App a b)
+        -- Counting ticks can hide a partially applied (!!).
+        -- Keep the argument opaque even when we cannot fold the call.
+        | intOperand b, selector scope (stripTicksE (const True) a) = visitList scope e
+        | Just (i, call, result) <- payloadLayout known (expand e) = foldInt e i call result
+        | otherwise = App <$> go scope a <*> go scope b
+    go scope (Cast e c) = (\x -> Cast x c) <$> go scope e
+    go scope (Tick t e) = Tick t <$> go scope e
+    go scope (Lam b e) = Lam b <$> go scope e
+    -- Preserve sharing if a dynamic index still refers to this list.
+    go scope (Let b@(NonRec i rhs) e)
+        | Lit _ <- rhs, returns addrPrimTyCon rhs = Let b <$> go (IndexString i rhs : scope) e
+        | let list = expand rhs, isOffsets list, closed list = Let b <$> go (IntList i list : scope) e
+        | otherwise = do
+            rhs' <- if isInput i then pure rhs else go scope rhs
+            let val = indexOperand scope (expand rhs')
+                scope' | selector scope (stripTicksE (const True) rhs') = IndexSelector i rhs' : scope
+                       | isInput i, intOperand rhs', closed val
+                       = IntPrimVal i val : scope
+                       | otherwise = scope
+            Let (NonRec i rhs') <$> go scope' e
+    go scope (Let b@(Rec pairs) e) = do
+        pairs' <- traverse (\(i, rhs) -> (,) i <$> go scope rhs) pairs
+        Let (Rec pairs') <$> go (loopScope b scope) e
+    go scope (Case scrut b t alts)
+#if !MIN_VERSION_GLASGOW_HASKELL(8,6,0,0)
+        -- GHC can unbox a count directly before the lookup. Only
+        -- evaluate the closed count, leaving the index arithmetic
+        -- to the same checks as a separately boxed input.
+        | [Alt DEFAULT [] body] <- alts, isInput b
+        , let arg = expand scrut
+        , countWorker arg, returns intPrimTyCon arg, closed arg = do
+            value <- exprToIntVal b (App (Var (dataConWorkId intDataCon)) arg)
+            case value of
+                Left _ -> descend
+                Right val -> do
+                    changed
+                    body' <- go (val : scope) body
+                    pure (Case (getScopeExpr val) b t [Alt DEFAULT [] body'])
 #endif
-            (,,) a args <$> offsetSubstitutionTree scope a_expr
+        -- The count may already have been evaluated outside the lookup.
+        -- Inlining a profiled method can stack its own ticks on
+        -- a count. Retain the whole scrutinee and use the literal
+        -- only to evaluate the lookup.
+        | [Alt DEFAULT [] body] <- alts, isInput b
+        , n@(Lit _) <- stripTicksTopE (const True) scrut
+        , returns intPrimTyCon n, hasCount scrut, not covered
+        = do
+            body' <- go (IntPrimVal b n : scope) body
+            pure (Case scrut b t [Alt DEFAULT [] body'])
+        | [Alt (DataAlt con) [x] rhs] <- alts
+        , con == intDataCon
+        -- An imported INLINE worker can bind a shared, boxed field
+        -- count locally. Substitute it in the evaluator copy only.
+        , let arg = indexOperand scope (expand scrut)
+        , (isInput x && safeIndexInput arg) || inlinedArity arg
+        , closed arg, stableIndex arg
+        -- A newly exposed field count could erase coverage on the
+        -- literal fields of a handwritten list in this continuation.
+        , not (covered && hasCount arg) = do
+            value <- exprToIntVal x arg
+            case value of
+                Left _ -> descend
+                Right val -> do
+                    changed
+                    let boxed = App (Var (dataConWorkId intDataCon)) (getScopeExpr val)
+                        rebuild body = Case boxed b t [Alt (DataAlt con) [x] body]
+                    rebuild <$> go (val : scope) rhs
+        | otherwise = descend
+      where
+        -- Descending into a rejected index can still force it through
+        -- another lookup or a payload alignment inside the scrutinee.
+        -- GHC reuses uniques in disjoint alternatives and subexpressions.
+        -- An index in one can share the unique of a lookup result in
+        -- another. Confirm that there is an index use in this continuation.
+        keep = (not (readsFromAddress scrut) && any usesInput alts) || choosesIndex scope inputs alts
+        usesInput (Alt _ xs rhs) = any (\i -> isInput i && i `elemVarSet` uses) (b : xs)
+          where uses = indexInputs scope (stripTicksE (const True) rhs)
+        descend = (\s -> Case s b t) <$> (if keep then pure scrut else go scope scrut)
+                                    <*> traverse visit alts
+        visit (Alt a xs rhs) = Alt a xs <$> go scope rhs
+    go _ e = pure e
 
-        new_case_expr <- offsetSubstitutionTree scope case_expr
-        -- Find the first error in alternative compilation
-        let c_err = find (\(_,_,e) -> isLeft e) e_new_alts
-        case c_err of
-            Nothing -> return $ Case <$> new_case_expr
-                <*> pure cb <*> pure t <*> pure [mkAlt a b ne | (a,b,Right ne)  <- e_new_alts]
-            Just (_,_,err) -> return err
-    -- Variable. Return it or try to replace it.
-    -- Must be here, otherwise other substitutions won't happen
-    -- due to replacement of offsets to lists.
-    | Var id <- expr
-    = do
-      let m_subs = inScopeAll scope expr
-          new_e = m_subs <|> Just expr
-      case new_e of
-          Just e -> return $ Right e
-          Nothing -> return $ Left $ OtherError  (text  "This shouldn't happen."
-                                      $$ text "`m_subs <|> Just e` cannot be `Nothing`.")
+    isInput i = i `elemVarSet` inputs
+
+    -- A dynamic tag can select between static offsets. Follow the
+    -- partial application, including any alias for (xs !!), and
+    -- leave the original index and its ticks untouched.
+    visitList scope (Let b e) = Let b <$> visitList scope e
+    visitList scope (Tick t e) = Tick t <$> visitList scope e
+    visitList scope (App fun ix) = (`App` ix) <$> go scope fun
+    visitList _ e = pure e
+
+    -- An index in an untaken branch may be out of bounds. A failed
+    -- projection must stay lazy, without losing other successful folds.
+    foldInt original i call result = do
+        value <- tryCompileExpr i call
+        case value of
+            Left _ -> pure original
+            Right n -> changed >> pure (result n)
 
 -----------------
 -- compilation --
 -----------------
 
+isOffsetMethod :: Id -> Bool
+isOffsetMethod i = isPeekId i || isSpecPeekId i || isChoicePeekId i ||
+                   isPokeId i || isSpecPokeId i || isChoicePokeId i
 
 -- | Compile the expression in Core Bind and replace it.
 compileGStorableBind :: CoreBind -> CoreM (Either Error CoreBind)
@@ -583,25 +1124,22 @@ compileGStorableBind core_bind
     | (NonRec id expr) <- core_bind
     , isAlignmentId id || isSpecAlignmentId id || isChoiceAlignmentId id
     = intSubstitution core_bind
-    -- Substitute offsets in peeks.
-    | (NonRec id expr) <- core_bind
-    , isPeekId id      || isSpecPeekId id || isChoicePeekId id
-    = offsetSubstitution core_bind
-    -- Substitute offsets in pokes.
-    | (NonRec id expr) <- core_bind
-    , isPokeId id      || isSpecPokeId id || isChoicePokeId id
+    | NonRec i _ <- core_bind, isOffsetMethod i
     = offsetSubstitution core_bind
     -- Everything else - nope.
     | otherwise = return $ Left $ CompilationNotSupported core_bind
 
--- | Put the expression back into the unfolding core expr.
+-- | GHC expects occurrence-analysed unfolding templates. Folding the
+-- last lookup can leave a dead offsets let referring to a top-level
+-- helper. Drop it before the simplifier removes that helper from scope.
 replaceUnfoldingBind :: CoreBind -> CoreBind
 replaceUnfoldingBind b
     | NonRec id expr <- b
     , isId id
     , id_info <- idInfo id
     , unfolding@CoreUnfolding{} <- unfoldingInfo id_info
-    = NonRec (setIdInfo id $ setUnfoldingInfo id_info unfolding{uf_tmpl = expr} ) expr
+    = let updated = unfolding{uf_tmpl = occurAnalyseExpr expr}
+      in NonRec (setIdInfo id (setUnfoldingInfo id_info updated)) expr
     | otherwise = b
 
 
@@ -609,13 +1147,16 @@ replaceUnfoldingBind b
 lintBind :: CoreBind -- ^ Core binding to use when returning CompilationError
          -> CoreBind -- ^ Core binding to check
          -> CoreM (Either Error CoreBind) -- ^ Success or failure
-lintBind b_old b@(NonRec id expr) = do
+lintBind = lintInScope []
+
+lintInScope :: [Var] -> CoreBind -> CoreBind -> CoreM (Either Error CoreBind)
+lintInScope scope b_old b@(NonRec id expr) = do
     dyn_flags <- getDynFlags
 #if MIN_VERSION_GLASGOW_HASKELL(9,6,0,0)
-    let lintConfig = initLintConfig dyn_flags []
+    let lintConfig = initLintConfig dyn_flags scope
     case lintExpr lintConfig expr of
 #else
-    case lintExpr dyn_flags [] expr of
+    case lintExpr dyn_flags scope expr of
 #endif
         Just sdoc -> do
 #if MIN_VERSION_GLASGOW_HASKELL(9,2,0,0)
@@ -626,13 +1167,13 @@ lintBind b_old b@(NonRec id expr) = do
             return $ Left $ CompilationError b_old err
         Nothing ->
             return $ Right b
-lintBind b_old b@(Rec bs) = do
+lintInScope scope b_old b@(Rec bs) = do
     dyn_flags <- getDynFlags
 #if MIN_VERSION_GLASGOW_HASKELL(9,6,0,0)
-    let lintConfig = initLintConfig dyn_flags []
+    let lintConfig = initLintConfig dyn_flags scope
     let errs = mapMaybe (\(_,expr) -> lintExpr lintConfig expr) bs
 #else
-    let errs = mapMaybe (\(_,expr) -> lintExpr dyn_flags [] expr) bs
+    let errs = mapMaybe (\(_,expr) -> lintExpr dyn_flags scope expr) bs
 #endif
 #if MIN_VERSION_GLASGOW_HASKELL(9,2,0,0)
     let convert = foldMap bagToList
@@ -654,10 +1195,11 @@ replaceIdsBind gstorable_bs other_bs (Rec    recs) = Rec $ map (\(id,e) -> (id,r
 -- | Rebind the entire recursive group locally. Top-level names can be
 -- exported or external. Put the original Ids in scope so GHC freshens the
 -- binders and consistently rewrites recursive calls and the result.
-localRec :: Id -> [(Id, CoreExpr)] -> CoreExpr
-localRec target pairs =
+localRec :: CoreExpr -> [(Id, CoreExpr)] -> CoreExpr
+localRec body [] = body
+localRec body pairs =
     let local i = setIdNotExported (localiseId i)
-        expr = Let (Rec [(local i, rhs) | (i, rhs) <- pairs]) (Var target)
+        expr = Let (Rec [(local i, rhs) | (i, rhs) <- pairs]) body
         scope = extendVarSetList (exprFreeVars expr) (map fst pairs)
     in substExpr
 #if !MIN_VERSION_GLASGOW_HASKELL(9,0,1,0)
@@ -682,11 +1224,11 @@ replaceIds gstorable_bs other_bs e@(Var id)
     | isLocalId id
     , ([id_here],rest) <- partition (\x -> id `elem` (map fst x)) $ [bs | Rec bs <- gstorable_bs]
     = let gs = [b | b@(NonRec _ _) <- gstorable_bs] ++ map Rec rest
-      in localRec id [(i, replaceIds gs other_bs e') | (i,e') <- id_here]
+      in localRec (Var id) [(i, replaceIds gs other_bs e') | (i,e') <- id_here]
     | isLocalId id
     , ([id_here],rest) <- partition (\x -> id `elem` (map fst x)) $ [bs | Rec bs <- other_bs]
     = let os = [b | b@(NonRec _ _) <- other_bs] ++ map Rec rest
-      in localRec id [(i, replaceIds gstorable_bs os e') | (i,e') <- id_here]
+      in localRec (Var id) [(i, replaceIds gstorable_bs os e') | (i,e') <- id_here]
     -- If is a global id, or id was not found (local inside the expression) - leave it alone.
     | otherwise = e
 -- Replace on the left and right side of application.
@@ -698,11 +1240,7 @@ replaceIds gstorable_bs other_bs (Let  b e)  = Let (replaceIdsBind gstorable_bs 
 -- Replace the case_expression and the altenatives.
 replaceIds gstorable_bs other_bs (Case e ev t alts) = do
     let new_e = replaceIds gstorable_bs other_bs e
-#if MIN_VERSION_GLASGOW_HASKELL(9,2,0,0)
     let new_alts = map (\(Alt alt ids exprs) -> Alt alt ids (replaceIds gstorable_bs other_bs exprs)) alts
-#else
-    let new_alts = map (\(alt, ids, exprs) -> (alt, ids, replaceIds gstorable_bs other_bs exprs)) alts
-#endif
     Case new_e ev t new_alts
 -- Replace the expression in Cast
 replaceIds gstorable_bs other_bs (Cast e c) = Cast (replaceIds gstorable_bs other_bs e) c
@@ -716,42 +1254,135 @@ compileGroups :: Flags            -- ^ Error handling.
               -> [[CoreBind]]     -- ^ Ordered gstorable bindings.
               -> [CoreBind]       -- ^ Non-gstorable bindings, used for replacing ids.
               -> CoreM [CoreBind] -- ^ The compiled (or not) bindings.
-compileGroups flags bind_groups bind_rest = compileGroups_rec flags 0 bind_groups bind_rest [] []
+compileGroups = compileGroupsWithRoots []
 
+-- Recursive methods stay in their original groups. Visit their workers
+-- in place even when no enclosing record uses the instance.
+compileGroupsWithRoots :: [Id] -> Flags -> [[CoreBind]] -> [CoreBind] -> CoreM [CoreBind]
+compileGroupsWithRoots roots flags groups rest = do
+    compileGroups_error flags 0 (map CompilationNotSupported recursive)
+    edits <- liftIO $ newIORef (emptyVarSet, emptyVarSet, [])
+    compiled <- go edits 0 [] recursive prepared
+    mapM_ (visit edits (rewriter compiled)) (filter isOffsetMethod roots)
+    (_, _, results) <- liftIO $ readIORef edits
+    compileGroups_error flags 0 (lefts results)
+    return (compiled ++ rights results)
+  where
+    -- Field types alone miss dependencies through Storable wrappers and
+    -- between methods of one instance. Follow references to shared
+    -- helpers without substituting their bodies just to find dependencies.
+    (methods, recursive) = partition isNonRecBind (concat groups)
+    scope = bindersOfBinds (rest ++ methods ++ recursive)
+    helperBinds = flattenBinds rest
+    helpers = mkVarEnv helperBinds
+    -- Only follow helpers reachable from peek and poke. Unrelated
+    -- callers can share a layout constant without making it an index.
+    accessors = [(i, rhs) | NonRec i rhs <- methods, isOffsetMethod i]
+    withHelpers = transCloVarSet (dependencies helpers (const True))
+    reachable = withHelpers $
+        unionVarSets (mkVarSet (filter isOffsetMethod roots) : map (exprFreeVars . snd) accessors)
+    called = [(i, rhs) | (i, rhs) <- helperBinds, i `elemVarSet` reachable]
+    raw = [(i, stripTicksE (const True) rhs) | (i, rhs) <- accessors ++ called]
+    -- An index can travel through several helpers before reaching (!!).
+    -- Classify their callers too, without expanding the shared bodies.
+    selectors = findSelectors [] raw
+    findSelectors known pending = case partition (selector known . snd) pending of
+        ([], _) -> known
+        (more, others) -> findSelectors (map (uncurry IndexSelector) more ++ known) others
+    -- An inlined lookup can use a floated index again in its negative
+    -- guard. Follow integer and Boolean aliases to keep the guard lazy.
+    floatedIndices = transCloVarSet (dependencies helpers indexDependency) $
+        unionVarSets [indexInputs selectors rhs | (_, rhs) <- raw]
+    -- Only membership matters for this union.
+    dependencies env keep ids = unionVarSets
+        [exprFreeVars rhs | i <- nonDetEltsUniqSet ids, isId i
+                          , Just rhs <- [lookupVarEnv env i], keep rhs]
+    prepared = [(b, replaceIdsBind shared [] b, withHelpers (exprFreeVars rhs))
+               | b@(NonRec _ rhs) <- methods]
 
--- | The insides of compileGroups method.
-compileGroups_rec :: Flags         -- ^ For error handling.
-                  -> Int           -- ^ Depth, useful for debugging.
-                  -> [[CoreBind]]  -- ^ Ordered GStorable bindings.
-                  -> [CoreBind]    -- ^ Other top-level bindings
-                  -> [CoreBind]    -- ^ Succesfull substitutions.
-                  -> [CoreBind]    -- ^ Unsuccesfull substitutions.
-                  -> CoreM [CoreBind] -- ^ Both successfull and unsuccesfull subtitutions.
-compileGroups_rec flags _ []       bind_rest subs not_subs = return $ concat [subs,not_subs]
-compileGroups_rec flags d (bg:bgs) bind_rest subs not_subs = do
-    let layer_replaced = map (replaceIdsBind bind_rest subs) bg
-    -- Compile and then lint.
-        compile_and_lint bind = do
-            e_compiled <- compileGStorableBind bind
-            -- Monad transformers would be nice here.
-            case e_compiled of
-                Right bind' -> lintBind bind (replaceUnfoldingBind bind')
-                _           -> return e_compiled
-    -- Compiled (or not) expressions
-    e_compiled <- mapM compile_and_lint layer_replaced
-    let errors = lefts e_compiled
-        compiled  = rights e_compiled
+    -- The interpreter may need a whole chain of helper functions to
+    -- evaluate a field size. Keep each reachable function once in its
+    -- local binding group instead of copying it at every call site.
+    -- Follow only the bindings that we put in the group. Crossing an
+    -- intervening value would copy its dependencies again on substitution.
+    functions = [(i, e) | NonRec i e@(Lam x _) <- rest, isId x]
+    withFunctions = transCloVarSet (dependencies (mkVarEnv functions) (const True))
+    shared = map share rest
+    share (NonRec i (Lam x body)) | isId x =
+        let deps = withFunctions (exprFreeVars body)
+            -- The interpreter needs only the new local definitions.
+            -- Stable unfoldings can still refer to the original helpers.
+            needed = [(setIdInfo f vanillaIdInfo, rhs)
+                     | (f, rhs) <- functions, f `elemVarSet` deps]
+        in NonRec i (Lam x (localRec body needed))
+    share b = b
 
-    -- Handle errors
-    not_compiled <- compileGroups_error flags d errors
-    -- Next iteration.
-    compileGroups_rec flags (d+1) bgs bind_rest (concat [compiled,subs]) (concat [not_compiled, not_subs])
+    -- Each dependency layer shares its set of static alignments.
+    rewriter done = rewriteOffsets known (replaceIds done shared)
+      where
+        known = knownAlignments
+            [replaceIds done [] rhs | (NonRec i _, NonRec _ rhs, _) <- prepared
+                                    , not (isOffsetMethod i)]
 
--- | Handle errors during the compileGroups stage.
-compileGroups_error :: Flags            -- ^ Error handling
-                    -> Int              -- ^ Current iteration
-                    -> [Error]          -- ^ List of errors
-                    -> CoreM [CoreBind] -- ^ Bindings from errors.
+    go _ _ done failed [] = return (done ++ failed)
+    go edits depth done failed pending = do
+        let remaining = mkVarSet [i | (NonRec i _, _, _) <- pending]
+            (blocked, ready) = partition (\(_, _, deps) -> deps `intersectsVarSet` remaining) pending
+        if null ready
+            then do
+                let originals = [b | (b, _, _) <- blocked]
+                compileGroups_error flags depth [OrderingFailedBinds depth originals]
+                return (done ++ failed ++ originals)
+            else do
+                results <- mapM (compile edits done (rewriter done)) ready
+                compileGroups_error flags depth (lefts results)
+                let skipped = [b | ((b, _, _), Left _) <- zip ready results]
+                go edits (depth+1) (rights results ++ done) (skipped ++ failed) blocked
+
+    -- A helper may be used by several methods and by ordinary code.
+    -- Mark it before descending so recursive calls keep their binders.
+    -- Only refresh unfoldings for methods and helpers with edits.
+    visit edits rewrite i
+        | indexDependency (Var i), i `elemVarSet` floatedIndices = return ()
+        | Just rhs <- lookupVarEnv helpers i = do
+            (seen, _, _) <- liftIO $ readIORef edits
+            unless (i `elemVarSet` seen) $ do
+                liftIO $ modifyIORef' edits (\(s, ids, bs) -> (extendVarSet s i, ids, bs))
+                changed <- liftIO $ newIORef False
+                rhs' <- rewrite (visit edits rewrite)
+                           (liftIO $ writeIORef changed True) selectors rhs
+                update <- liftIO $ readIORef changed
+                -- A stable unfolding can still contain the original lookups
+                -- after they float into separate bindings. Refresh callers
+                -- of edited helpers as well as the method workers themselves.
+                (_, updated, _) <- liftIO $ readIORef edits
+                when (update || isOffsetMethod i || exprFreeVars rhs `intersectsVarSet` updated) $ do
+                    result <- lintInScope scope (NonRec i rhs) (replaceUnfoldingBind (NonRec i rhs'))
+                    let record (s, ids, bs) =
+                            (s, if isRight result then extendVarSet ids i else ids, result : bs)
+                    liftIO $ modifyIORef' edits record
+        | otherwise = return ()
+
+    -- Diagnostics may refer to a subexpression. Always retain the entire
+    -- original binding as the fallback, including its unfolding.
+    compile edits _ rewrite (original@(NonRec i rhs), _, _)
+        | isOffsetMethod i = do
+            rhs' <- rewrite (visit edits rewrite) (return ()) selectors rhs
+            lintInScope scope original (replaceUnfoldingBind (NonRec i rhs'))
+    compile _ done _ (original, expanded, deps) = do
+        let b | isEmptyVarSet deps = expanded
+              | otherwise = replaceIdsBind done [] expanded
+        case b of
+            NonRec _ e | not (closed e) ->
+                return $ Left $ CompilationError original [text "A local dependency could not be resolved"]
+            _ -> do
+                result <- compileGStorableBind b
+                case result of
+                    Right bind -> lintBind original (replaceUnfoldingBind bind)
+                    Left err -> return (Left err)
+
+-- | Report errors during the compileGroups stage.
+compileGroups_error :: Flags -> Int -> [Error] -> CoreM ()
 compileGroups_error flags d errors = do
    let (Flags verb to_crash) = flags
        -- To crash handler
@@ -768,17 +1399,5 @@ compileGroups_error flags d errors = do
            [] -> return ()
            -- Print with header
            ls ->  putMsg $ print_header (vcat (map (pprError verb) errs))
-       -- Get the bindings from errors.
-       ungroup err = case err of
-           (CompilationNotSupported bind)   -> Just bind
-           (CompilationError        bind _) -> Just bind
-           -- If we get Nothing, we will probably get missing symbols.
-           -- TODO: Handle such situations.
-           _                               -> Nothing
-
-   -- Print errors
    printer errors
-   -- Crash if conditions are met
    when to_crash $ crasher errors
-   -- Return bindings
-   return $ mapMaybe ungroup errors

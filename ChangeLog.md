@@ -9,6 +9,36 @@
   ([PR #15](https://github.com/mkloczko/derive-storable-plugin/pull/15)).
 * Keep recursive helper groups in scope and give their local copies fresh
   names to avoid duplicate symbols. Add client and Core regression tests.
+* Fold static field offsets across the supported GHC versions, including
+  computed field indices, call-stack arguments to `!!` and inlined list
+  indexing loops. Fold sum payload alignment and constructor counts.
+  Defer inlining so callers in the instance module use the optimised
+  methods too. Test both static and runtime-dependent layouts.
+* Preserve whole methods on evaluation failure. Leave failed lookups
+  and opaque indices in their original branches. Order substitutions by
+  Core dependencies, including wrapped fields and calls within one instance.
+* Keep shared definitions in scope when optimising reads and writes.
+  Fold offsets in floated helpers without copying unrelated state into
+  the generated methods. Preserve sharing between helper functions
+  when checking dependencies and evaluating layouts. Fold static reads
+  before runtime tags and keep conditional indices lazy.
+* Optimise concrete specialisations and local calls to handwritten methods.
+  Report skipped polymorphic methods consistently. Recognise indexing
+  loops under debug annotations and in join points.
+* Handle nested field counts in wide records on GHC 8.2 and 8.4. Keep
+  custom list traversals and opaque indices lazy under coverage builds.
+  Match literal and function type arguments. Help GHC 9.14 match
+  specialisations that depend on other specialisations or on literal
+  `KnownNat` dictionaries.
+* Use the instance dictionary to distinguish `GStorable` methods from
+  identically named methods of other classes.
+* Fold layouts for newtypes deriving `GStorable` and for records containing
+  them. Handle local methods and imported `INLINE` methods, including those
+  grouped recursively when GHC specialises a caller. Follow imported
+  `INLINE` size and alignment methods through nested records and constant
+  layouts through chains of newtypes.
+* Require `derive-storable >= 0.3.1.1` for `+sumtypes` and exercise sum
+  types with Core Lint in CI. Keep the existing default bounds.
 
 ## 0.2.3.7  -- 2023-05-07
 

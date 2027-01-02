@@ -33,6 +33,7 @@ module Foreign.Storable.Generic.Plugin.Internal.Types
     , getOffsetsType
     -- Combinations of above
     , getGStorableType
+    , getConcreteGStorableType
     , getGStorableMethodType
     )
     where
@@ -41,6 +42,7 @@ module Foreign.Storable.Generic.Plugin.Internal.Types
 
 
 #if MIN_VERSION_GLASGOW_HASKELL(9,0,1,0)
+import GHC.Plugins (moduleName, moduleNameString, nameModule_maybe)
 import GHC.Core          (Bind(..),Expr(..), CoreExpr, CoreBind, CoreProgram, Alt)
 import GHC.Types.Literal (Literal(..))
 import GHC.Types.Id      (isLocalId, isGlobalId,Id)
@@ -64,7 +66,12 @@ import GHC.Core.Opt.Pipeline.Types (CoreToDo(..))
 import GHC.Core.Opt.Monad (CoreToDo(..))
 #endif
 import GHC.Types.Basic (CompilerPhase(..))
-import GHC.Core.Type (isAlgType, splitTyConApp_maybe)
+import GHC.Core.Type (funArgTy, funResultTy, noFreeVarsOfType, splitTyConApp_maybe)
+#if MIN_VERSION_GLASGOW_HASKELL(9,6,0,0)
+import GHC.Core.Type (isConstraintKind, typeKind)
+#else
+import GHC.Core.Type (isPredTy)
+#endif
 import GHC.Core.TyCon (TyCon(..),algTyConRhs, visibleDataCons)
 import GHC.Builtin.Types   (intDataCon)
 import GHC.Core.DataCon    (dataConWorkId,dataConOrigArgTys)
@@ -72,6 +79,7 @@ import GHC.Core.Make       (mkWildValBinder)
 import GHC.Utils.Outputable (cat, ppr, SDoc, showSDocUnsafe)
 import GHC.Core.Opt.Monad (putMsg, putMsgS)
 #elif MIN_VERSION_GLASGOW_HASKELL(8,2,1,0)
+import GhcPlugins (moduleName, moduleNameString, nameModule_maybe)
 import CoreSyn (Bind(..),Expr(..), CoreExpr, CoreBind, CoreProgram, Alt)
 import Literal (Literal(..))
 import Id  (isLocalId, isGlobalId,Id)
@@ -85,7 +93,7 @@ import HscMain (hscCompileCoreExpr)
 import HscTypes (HscEnv,ModGuts(..))
 import CoreMonad (CoreM,CoreToDo(..), getHscEnv)
 import BasicTypes (CompilerPhase(..))
-import Type (isAlgType, splitTyConApp_maybe)
+import Type (funArgTy, funResultTy, isPredTy, noFreeVarsOfType, splitTyConApp_maybe)
 import TyCon (TyCon(..),algTyConRhs, visibleDataCons)
 import TysWiredIn (intDataCon)
 import DataCon    (dataConWorkId,dataConOrigArgTys)
@@ -150,8 +158,9 @@ type TyCoVarBinder = ForAllTyBinder
 
 -- | Check whether the type is integer
 isIntType :: Type -> Bool
-isIntType (TyConApp int []) = int == intTyCon
-isIntType _                 = False
+isIntType t = case splitTyConApp_maybe t of
+    Just (tc, []) -> tc == intTyCon
+    _ -> False
 
 -- | Check whether the type is a Pointer
 isPtrType :: Type -> Bool
@@ -191,107 +200,50 @@ isStateRealWorld :: Type -> Bool
 isStateRealWorld t@(TyConApp st [rl]) = isStatePrimType t && isRealWorldType rl
 isStateRealWorld _ = False
 
--- | Check whether the type constuctor is a GStorable
+-- | Check the defining module too. Other classes can use the same name.
 isGStorableInstTyCon :: TyCon -> Bool
-isGStorableInstTyCon tc = getOccName (tyConName tc) == mkOccName N.tcClsName "GStorable"
+isGStorableInstTyCon tc =
+    getOccName name == mkOccName N.tcClsName "GStorable" &&
+    fmap (moduleNameString . moduleName) (nameModule_maybe name) ==
+        Just "Foreign.Storable.Generic.Internal"
+  where
+    name = tyConName tc
 
--- | Check whether the type is of kind * -> Constraint.
+-- | Does a type represent a constraint?
 hasConstraintKind :: Type -> Bool
-hasConstraintKind ty
-    | TyConApp tc   [a]     <- ty
-    , ForAllTy star kind_ty <- tyConKind tc
-    , TyConApp k_tc []      <- kind_ty
-    = constraintKindTyCon == k_tc
-    | otherwise = False
+#if MIN_VERSION_GLASGOW_HASKELL(9,6,0,0)
+hasConstraintKind = isConstraintKind . typeKind
+#else
+hasConstraintKind = isPredTy
+#endif
 
--- | Check whether the type has GStorable constraints.
+-- | ForAllTy binds type variables. Dictionary arguments occur in FunTy.
 hasGStorableConstraints :: Type -> Bool
-hasGStorableConstraints t
-    | ForAllTy bind next  <- t
-#if MIN_VERSION_GLASGOW_HASKELL(8,2,1,0)
-    , isId $ binderVar bind
-    , gstorable_cons <- varType $ binderVar bind
-#else
-    , Anon gstorable_cons <- bind
-#endif
-    , hasConstraintKind gstorable_cons
-    , TyConApp gstorable_tc [_] <- gstorable_cons
-    , isGStorableInstTyCon gstorable_tc
-    = True
-    | ForAllTy _ next <- t
-    = hasGStorableConstraints next
-    | otherwise = False
+hasGStorableConstraints (ForAllTy _ t) = hasGStorableConstraints t
+hasGStorableConstraints t@FunTy{} =
+    isJust (getGStorableInstType (funArgTy t)) || hasGStorableConstraints (funResultTy t)
+hasGStorableConstraints _ = False
 
-
--- | Get the type from GStorable instance.
+-- | Get the instance type from a GStorable dictionary.
 getGStorableInstType :: Type -> Maybe Type
+getGStorableInstType (ForAllTy _ t) = getGStorableInstType t
 getGStorableInstType t
-    | hasConstraintKind t
-    , TyConApp gstorable [the_t] <- t
-    = Just the_t
-    -- Ignore forall a. a, GStorable a =>, etc..
-    | ForAllTy _ some_t <- t  = getGStorableInstType some_t
-    | otherwise               = Nothing
+    | Just (cls, [arg]) <- splitTyConApp_maybe t
+    , isGStorableInstTyCon cls = Just arg
+    | otherwise = Nothing
 
-
--- | Get the type from GStorable alignment method
+-- | Both layout methods have type a -> Int. Expand synonyms such as
+-- Size and Alignment, but do not mistake a dictionary for the argument.
 getAlignmentType :: Type -> Maybe Type
-getAlignmentType t
-    -- Assuming there are no anonymous ty bind between
-    -- the type and the integer, ie no : Type -> forall a. Int
-#if   MIN_VERSION_GLASGOW_HASKELL(9,0,1,0)
-    | FunTy _ _ t1 t2 <- t
-    -- , isIntType t2
-    , TyConApp _ _ <- t2
-    , the_t <- t1
-#elif MIN_VERSION_GLASGOW_HASKELL(8,10,0,0)
-    | FunTy _ t1 t2 <- t
-    -- , isIntType t2
-    , TyConApp _ _ <- t2
-    , the_t <- t1
-#elif MIN_VERSION_GLASGOW_HASKELL(8,2,1,0)
-    | FunTy t1 t2 <- t
-    , isIntType t2
-    , the_t <- t1
-#else
-    | ForAllTy ty_bind int_t <- t
-    , isIntType int_t
-    , Anon the_t <- ty_bind
-#endif
-    = Just the_t
-    | ForAllTy _ some_t <- t = getAlignmentType some_t
-    | otherwise  = Nothing
+getAlignmentType = getSizeType
 
--- | Get the type from GStorable sizeOf method
 getSizeType :: Type -> Maybe Type
-getSizeType t
-    -- Assuming there are no anonymous ty bind between
-    -- the type and the integer, ie no : Type -> forall a. Int
-#if   MIN_VERSION_GLASGOW_HASKELL(9,0,1,0)
-    | FunTy _ _ t1 t2 <- t
-    -- , isIntType t2
-    , TyConApp _ _ <- t2
-    , the_t <- t1
-#elif MIN_VERSION_GLASGOW_HASKELL(8,10,0,0)
-    | FunTy _ t1 t2 <- t
-    -- , isIntType t2
-    , TyConApp _ _ <- t2
-    , the_t <- t1
-#elif MIN_VERSION_GLASGOW_HASKELL(8,2,1,0)
-    | FunTy t1 t2 <- t
-    , isIntType t2
-    , the_t <- t1
-#else
-    | ForAllTy ty_bind int_t <- t
-    , isIntType int_t
-    , Anon the_t <- ty_bind
-#endif
-    = Just the_t
-    | ForAllTy _ some_t <- t = getSizeType some_t
-    | otherwise  = Nothing
-
-
-
+getSizeType (ForAllTy _ t) = getSizeType t
+getSizeType t@FunTy{}
+    | isIntType (funResultTy t)
+    , not (hasConstraintKind (funArgTy t))
+    = Just (funArgTy t)
+getSizeType _ = Nothing
 
 -- | Get the type from GStorable peek method
 getPeekType :: Type -> Maybe Type
@@ -427,6 +379,14 @@ getOffsetsType ty
 getGStorableType :: Type -> Maybe Type
 getGStorableType t' = getGStorableInstType t <|> getSizeType t <|> getAlignmentType t <|> getPokeType t <|> getPeekType t
     where t = removeProxy t'
+
+-- | The pointer parameter of a peek or poke may still be polymorphic.
+-- Only the instance type itself needs to be closed.
+getConcreteGStorableType :: Type -> Maybe Type
+getConcreteGStorableType ty = do
+    t <- getGStorableType ty
+    if noFreeVarsOfType t && not (hasGStorableConstraints ty)
+        then Just t else Nothing
 
 -- | Combination of type getters for GStorable methods.
 getGStorableMethodType :: Type -> Maybe Type

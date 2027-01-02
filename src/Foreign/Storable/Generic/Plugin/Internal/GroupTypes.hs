@@ -17,6 +17,7 @@ module Foreign.Storable.Generic.Plugin.Internal.GroupTypes
     , getDataConArgs
     -- CoreBind ordering
     , groupBinds
+    , groupBindsBy
     )
 where
 
@@ -198,25 +199,24 @@ getDataConArgs t
 groupBinds :: [[Type]]   -- ^ Type groups.
            -> [CoreBind] -- ^ Should be only NonRecs.
            -> ([[CoreBind]], Maybe Error)
--- perhaps add some safety so non-recs won't get here.
-groupBinds type_groups binds = groupBinds_rec type_groups binds []
+groupBinds = groupBindsBy (getGStorableType . varType)
 
--- | Iteration for groupBinds
-groupBinds_rec :: [[Type]]      -- ^ Group of types
-               -> [CoreBind]    -- ^ Ungrouped bindings
-               -> [[CoreBind]]  -- ^ Grouped bindings
-               -> ([[CoreBind]], Maybe Error) -- ^ Grouped bindings, and perhaps an error)
-groupBinds_rec []       []    acc = (reverse acc,Nothing)
-groupBinds_rec (a:as)   []    acc = (reverse acc,Just $ OtherError msg)
-    where msg =    text "Could not find any bindings."
-                $$ text "Is the second pass placed after main simplifier phases ?"
-groupBinds_rec []       binds acc = (reverse acc,Just $ OrderingFailedBinds (length acc) binds)
-groupBinds_rec (tg:tgs) binds acc = do
-    let predicate (NonRec id _) = case getGStorableType $ varType id of
-            Just t -> t `elemType` tg
-            Nothing -> False
-        predicate (Rec _) = False
-    let (layer, rest) = partition predicate binds
-    if length layer == 0
-        then (reverse acc, Just $ OrderingFailedBinds (length acc) rest)
-        else groupBinds_rec tgs rest (reverse layer:acc)
+-- | Use the instance type of each method, including methods cast to IO
+-- at the point where the dictionary is constructed.
+groupBindsBy :: (Id -> Maybe Type) -> [[Type]] -> [CoreBind] -> ([[CoreBind]], Maybe Error)
+groupBindsBy methodType groups binds = groupBinds_rec groups binds []
+  where
+    groupBinds_rec []       []    acc = (reverse acc,Nothing)
+    groupBinds_rec (a:as)   []    acc = (reverse acc,Just $ OtherError msg)
+        where msg =    text "Could not find any bindings."
+                    $$ text "Is the second pass placed after main simplifier phases ?"
+    groupBinds_rec []       binds acc = (reverse acc,Just $ OrderingFailedBinds (length acc) binds)
+    groupBinds_rec (tg:tgs) binds acc = do
+        let predicate (NonRec id _) = case methodType id of
+                Just t -> t `elemType` tg
+                Nothing -> False
+            predicate (Rec _) = False
+        let (layer, rest) = partition predicate binds
+        if length layer == 0
+            then (reverse acc, Just $ OrderingFailedBinds (length acc) rest)
+            else groupBinds_rec tgs rest (reverse layer:acc)

@@ -1,8 +1,10 @@
 {-# LANGUAGE CPP #-}
 module Main where
 
+import Control.Exception (evaluate)
 import Control.Monad (forM_, unless)
-import Foreign.Storable.Generic.Plugin.Internal.Compile (replaceIdsBind)
+import System.Timeout (timeout)
+import Foreign.Storable.Generic.Plugin.Internal.Compile (indexInputs, replaceIdsBind)
 #if MIN_VERSION_GLASGOW_HASKELL(9,0,1,0)
 import GHC.Plugins
 import GHC.Types.Unique (mkUnique)
@@ -20,8 +22,28 @@ boolId n = mkSysLocal (fsLit ("x" ++ show n)) (mkUnique 'z' (fromIntegral n))
 #endif
   boolTy
 
+-- A module can contain deeply nested local functions unrelated to the
+-- instance. Rescanning each lambda to classify it as a selector used to
+-- double the work at every level. This tree has no list lookups.
+checkIndexScan :: IO ()
+checkIndexScan = do
+  let intId n = setIdType (boolId n) intTy
+      nested 0 v = Var v
+      nested n v =
+        let x = intId (2*n)
+            rhs = Lam x (nested (n-1) x)
+            f = setIdType (boolId (2*n + 1)) (exprType rhs)
+        in Let (NonRec f rhs) (App (Var f) (Var v))
+      uses = indexInputs [] (nested 28 (intId 1))
+  result <- timeout 5000000 (evaluate (isEmptyVarSet uses))
+  case result of
+    Nothing -> fail "Index scan timed out on nested functions"
+    Just False -> fail "Index scan found a spurious index"
+    Just True -> return ()
+
 main :: IO ()
 main = do
+  checkIndexScan
   let entry = boolId 1
       k = boolId 2
       unused = boolId 3

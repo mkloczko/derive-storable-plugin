@@ -13,6 +13,11 @@ Various helping functions.
 module Foreign.Storable.Generic.Plugin.Internal.Helpers where
 
 #if MIN_VERSION_GLASGOW_HASKELL(9,0,1,0)
+#if MIN_VERSION_GLASGOW_HASKELL(9,6,0,0)
+import qualified GHC.Core.TyCo.Compare as GHC (eqType)
+#else
+import qualified GHC.Core.Type as GHC (eqType)
+#endif
 import GHC.Core          (Bind(..),Expr(..), CoreExpr, CoreBind, CoreBndr, CoreProgram, Alt(..))
 import GHC.Types.Literal (Literal(..))
 import GHC.Types.Id      (isLocalId, isGlobalId,Id)
@@ -44,6 +49,7 @@ import GHC.Core.Make       (mkWildValBinder)
 import GHC.Utils.Outputable (cat, ppr, SDoc, showSDocUnsafe)
 import GHC.Core.Opt.Monad (putMsg, putMsgS)
 #elif MIN_VERSION_GLASGOW_HASKELL(8,2,1,0)
+import qualified Type as GHC (eqType)
 import CoreSyn (Bind(..),Expr(..), CoreExpr, CoreBind, CoreProgram, Alt)
 import Literal (Literal(..))
 import Id  (isLocalId, isGlobalId,Id)
@@ -152,19 +158,10 @@ cutOccName n occ_name = mkOccName (occNameSpace occ_name) name_string
     where name_string = take n $ occNameString occ_name
 
 
--- HACK for type equality
--- | Equality for types
+-- | Match concrete methods to their dictionaries using GHC's type
+-- equality. Arguments can include type literals, functions and synonyms.
 eqType :: Type -> Type -> Bool
-eqType (TyVarTy v1) (TyVarTy v2) = v1 == v2
-eqType (AppTy t1a t1b) (AppTy t2a t2b) = t1a `eqType` t2a && t1b `eqType` t2b
-eqType (TyConApp tc1 ts1) (TyConApp tc2 ts2) = tc1 == tc2 && (and $ zipWith eqType ts1 ts2)
-#if MIN_VERSION_GLASGOW_HASKELL(8,2,1,0)
-eqType (ForAllTy tb1 t1)  (ForAllTy tb2 t2)  = tb1 `eqTyVarBind` tb2 && t1 `eqType` t2
-#else
-eqType (ForAllTy tb1 t1)  (ForAllTy tb2 t2)  = tb1 `eqTyBind` tb2 && t1 `eqType` t2
-#endif
--- Not dealing with type coercions or casts.
-eqType _ _                     = False
+eqType = GHC.eqType
 
 -- | Equality for type binders
 eqTyBind :: TyBinder -> TyBinder -> Bool

@@ -1,0 +1,98 @@
+name: Sum types
+on:
+  pull_request:
+  push:
+    branches: [dev/update, master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  sumtypes:
+    name: GHC ${{ matrix.ghc }} (+sumtypes)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # GHC 8.4 exercises the older field and constructor count workers.
+        ghc: ['8.4.4', '8.6.5', '9.6.7', '9.14.2']
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      # Use the exact source of derive-storable#12 until 0.3.1.1 is on Hackage.
+      - uses: actions/checkout@v7
+        with:
+          repository: mkloczko/derive-storable
+          ref: a38f76ff66c6bcc59988359a6e878df13425dc74
+          path: library
+          persist-credentials: false
+      - uses: haskell-actions/setup@v2.11.0
+        with:
+          ghc-version: ${{ matrix.ghc }}
+          cabal-version: '3.18.1.0'
+      - name: Test sum types and lint the plugin clients with debug information
+        run: |
+          cat > cabal.project <<'PROJECT'
+          packages: . library
+          package derive-storable-plugin
+            ghc-options: -dcore-lint -g
+          PROJECT
+          cabal test all --flags=+sumtypes --test-show-details=direct
+      - name: Check for runtime layout calls in derived instances and tag lookups
+        run: |
+          object=$(find dist-newstyle -path '*/offsets-tmp/Layout.o' -print -quit)
+          test -n "$object"
+          nm -u "$object" "${object%/*}/Counts.o" > layout-symbols.txt
+          if grep -E 'calc(Size|Offsets|Alignment)|[nN]oFields|[sS]umArity' layout-symbols.txt; then
+            exit 1
+          fi
+          echo 'Static layout checks passed'
+      - name: Compile a client with shared helpers
+        if: matrix.ghc == '9.14.2'
+        run: |
+          mkdir -p dist-shared
+          cabal exec --flags=+sumtypes -- timeout --kill-after=5s 90s \
+            ghc -O2 -fforce-recomp -dcore-lint -outputdir dist-shared \
+            -package derive-storable -package derive-storable-plugin \
+            -fplugin=Foreign.Storable.Generic.Plugin \
+            -fplugin-opt=Foreign.Storable.Generic.Plugin:-crash \
+            test/Shared/Main.hs -o dist-shared/check +RTS -M1G -RTS
+          dist-shared/check
+          echo 'Shared helpers passed'
+      - name: Test profiled field counts and imported layouts
+        if: startsWith(matrix.ghc, '9.')
+        run: |
+          cat > profiling.project <<'PROJECT'
+          packages: . library
+          profiling: True
+          package derive-storable-plugin
+            optimization: 2
+            ghc-options: -dcore-lint
+            profiling-detail: none
+          package derive-storable
+            profiling-detail: exported-functions
+          PROJECT
+          cabal test --project-file=profiling.project --builddir=dist-profiling \
+            --flags=+sumtypes --test-show-details=direct derive-storable-plugin:test:offsets
+      - name: Check fallback when only the old library enables sum types
+        if: matrix.ghc == '9.14.2'
+        shell: bash
+        run: |
+          cat > legacy.project <<'PROJECT'
+          packages: .
+          constraints: derive-storable ==0.3.1.0,
+                       derive-storable +sumtypes,
+                       derive-storable-plugin -sumtypes
+          PROJECT
+          cabal build --project-file=legacy.project --builddir=dist-legacy lib:derive-storable-plugin
+          cabal exec --project-file=legacy.project --builddir=dist-legacy -- \
+            ghc -O2 -fforce-recomp -dcore-lint -outputdir dist-legacy \
+            -package derive-storable -package derive-storable-plugin \
+            -fplugin=Foreign.Storable.Generic.Plugin test/Legacy/Main.hs \
+            -o dist-legacy/check 2>&1 | tee dist-legacy/check.log
+          if grep -E 'panic!|refineFromInScope|Core Lint errors|is out of scope' dist-legacy/check.log; then exit 1; fi
+          dist-legacy/check
+          echo 'Legacy library fallback passed'
