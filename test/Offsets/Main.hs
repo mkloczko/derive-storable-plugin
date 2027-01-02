@@ -395,13 +395,16 @@ checkPairs =
 -- Each range contains distinct bytes. A baked-in interpreter address
 -- can select the wrong byte even if a round trip happens to succeed.
 checkAddresses :: IO ()
-checkAddresses = allocaBytesAligned 264 4 $ \p -> do
-  forM_ [0..259] $ \i -> pokeByteOff p (i + 2) (fromIntegral i :: Word8)
-  let value = Addressed (fromIntegral firstSlot) (fromIntegral (132 + secondSlot))
+checkAddresses = allocaBytesAligned 392 4 $ \p -> do
+  forM_ [0..387] $ \i -> pokeByteOff p (i + 2) (fromIntegral i :: Word8)
+  let value = Addressed (fromIntegral firstSlot)
+                        (fromIntegral (132 + secondSlot))
+                        (fromIntegral (260 + importedSlot))
   expect value =<< gpeekByteOff p 2
-  gpokeByteOff p 2 (Addressed 43 57)
+  gpokeByteOff p 2 (Addressed 43 57 81)
   expect (43 :: Word8) =<< peekByteOff p (2 + firstSlot)
   expect (57 :: Word8) =<< peekByteOff p (2 + 132 + secondSlot)
+  expect (81 :: Word8) =<< peekByteOff p (2 + 260 + importedSlot)
 
 checkIndices :: IO ()
 checkIndices = do

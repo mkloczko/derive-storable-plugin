@@ -62,7 +62,7 @@ import GHC.Core.Opt.OccurAnal (occurAnalyseExpr)
 import GHC.Core (Bind(..),Expr(..), CoreExpr, CoreBind, CoreProgram, Alt(..), AltCon(..), isId, Unfolding(..))
 import GHC.Types.Literal (Literal(..))
 import GHC.Builtin.PrimOps (PrimOp(IntSubOp))
-import GHC.Types.Id      (isPrimOpId_maybe, isLocalId, isGlobalId,setIdInfo, Id)
+import GHC.Types.Id      (isPrimOpId_maybe, isDataConWorkId, isLocalId, isGlobalId, setIdInfo, Id)
 import GHC.Types.Id.Info (IdInfo(..), setUnfoldingInfo, unfoldingInfo)
 import GHC.Types.Var             (Var(..))
 import GHC.Types.Name            (getOccName,mkOccName,getSrcSpan)
@@ -109,7 +109,7 @@ import OccurAnal (occurAnalyseExpr)
 import CoreSyn (Bind(..),Expr(..), CoreExpr, CoreBind, CoreProgram, Alt, AltCon(..), isId, Unfolding(..))
 import Literal (Literal(..))
 import PrimOp (PrimOp(IntSubOp))
-import Id  (isPrimOpId_maybe, isLocalId, isGlobalId,setIdInfo, Id)
+import Id  (isPrimOpId_maybe, isDataConWorkId, isLocalId, isGlobalId, setIdInfo, Id)
 import IdInfo (IdInfo(..), setUnfoldingInfo)
 import Var (Var(..))
 import Name (getOccName,mkOccName,getSrcSpan)
@@ -571,23 +571,37 @@ offsetLookup scope (i, list, ix, rebuild) = do
         call = foldr Let raw [NonRec v l | IndexString v l <- scope, v `elemVarSet` free]
     guard (closed call && returns intTyCon call)
     guard (exprOkForSpeculation index || (profiledIndex index && not (hasCoverage list)))
-    guard (not (addressInIndex index))
+    guard (stableIndex index)
     return (i, call)
 
--- An address can differ between the interpreter and the executable,
--- even when GHC can safely speculate on the arithmetic. Check only
--- the index. The indexer's error call stack can contain strings too.
-addressInIndex :: CoreExpr -> Bool
-addressInIndex e@Lit{} = returns addrPrimTyCon e
-addressInIndex e@Var{} = returns addrPrimTyCon e
-addressInIndex (App a b) = addressInIndex a || addressInIndex b
-addressInIndex (Let b e) = any addressInIndex (getExprsBind b) || addressInIndex e
-addressInIndex (Case e _ _ alts) =
-    addressInIndex e || or [addressInIndex rhs | Alt _ _ rhs <- alts]
-addressInIndex (Lam _ e) = addressInIndex e
-addressInIndex (Cast e _) = addressInIndex e
-addressInIndex (Tick _ e) = addressInIndex e
-addressInIndex _ = False
+-- Speculation only tells us it is safe to evaluate an expression.
+-- Even a closed, already evaluated Int can depend on the address of a
+-- string in the executable. Check the index independently of the
+-- indexer's error call stack, which can legitimately contain strings.
+-- Local operands have their definitions in the closed expression.
+-- Only trust imported values that are known constants or count helpers.
+stableIndex :: CoreExpr -> Bool
+stableIndex e@Lit{} = not (returns addrPrimTyCon e)
+stableIndex e@(Var i)
+    | returns addrPrimTyCon e = False
+    | isLocalId i || isDataConWorkId i || isJust (isPrimOpId_maybe i) = True
+    | fromModule "Foreign.Storable.Generic.Tools.TypeFuns"
+        ["noFields", "$wnoFields", "sumArity", "$wsumArity"] i = True
+#if !MIN_VERSION_GLASGOW_HASKELL(8,6,0,0)
+    | fromModule "GHC.Integer.Type" ["wordToInteger", "integerToInt"] i ||
+        fromModule "GHC.Natural" ["underflowError"] i = True
+#endif
+    | CoreUnfolding{uf_tmpl = tmpl} <- unfoldingInfo (idInfo i)
+    , App (Var box) (Lit _) <- untick tmpl = box == dataConWorkId intDataCon
+    | otherwise = False
+stableIndex (App a b) = stableIndex a && stableIndex b
+stableIndex (Let b e) = all stableIndex (getExprsBind b) && stableIndex e
+stableIndex (Case e _ _ alts) =
+    stableIndex e && and [stableIndex rhs | Alt _ _ rhs <- alts]
+stableIndex (Lam _ e) = stableIndex e
+stableIndex (Cast e _) = stableIndex e
+stableIndex (Tick _ e) = stableIndex e
+stableIndex _ = True
 
 -- A shared index can depend on an already unboxed field count.
 indexOperand :: [OffsetScope] -> CoreExpr -> CoreExpr
@@ -1027,7 +1041,7 @@ rewriteOffsets known expand visitHelper changed initial root = go initial root
         -- count locally. Substitute it in the evaluator copy only.
         , let arg = indexOperand scope (expand scrut)
         , (isInput x && safeIndexInput arg) || inlinedArity arg
-        , closed arg, not (addressInIndex arg)
+        , closed arg, stableIndex arg
         -- A newly exposed field count could erase coverage on the
         -- literal fields of a handwritten list in this continuation.
         , not (covered && hasCount arg) = do

@@ -1,18 +1,25 @@
 {-# LANGUAGE DeriveAnyClass, DeriveGeneric, FlexibleInstances #-}
-{-# LANGUAGE DerivingStrategies, GeneralizedNewtypeDeriving #-}
+{-# LANGUAGE DerivingStrategies, GeneralizedNewtypeDeriving, MagicHash #-}
 -- Compile these records without the plugin. The instances in Main
 -- must simplify the imported methods themselves.
 module External
     ( External(..), ExternalBox(..), ImportedField(..), NestedExternal(..)
-    , Request(..), Envelope(..), ExternalPair(..), fieldAlignment
+    , Request(..), Envelope(..), ExternalPair(..), fieldAlignment, importedSlot
     ) where
 
 import Data.Functor.Identity (Identity)
 import Data.Word
 import Foreign.Storable.Generic
+import GHC.Exts (Int(..), addr2Int#, andI#, uncheckedIShiftRL#)
 import GHC.Generics (Generic)
 import System.Environment (lookupEnv)
 import System.IO.Unsafe (unsafePerformIO)
+
+-- GHC can consider the imported Int evaluated even though the
+-- interpreter and the executable can compute different values.
+{-# INLINABLE importedSlot #-}
+importedSlot :: Int
+importedSlot = I# (andI# (uncheckedIShiftRL# (addr2Int# "imported slot"#) 10#) 127#)
 
 newtype ImportedField = ImportedField Word32 deriving (Eq, Show)
 
