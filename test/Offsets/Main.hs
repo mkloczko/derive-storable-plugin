@@ -5,6 +5,7 @@
 {-# OPTIONS_GHC -fplugin-opt=Foreign.Storable.Generic.Plugin:-crash #-}
 module Main where
 
+import AddressIndex (Addressed(..), firstSlot, secondSlot)
 import Control.Exception (ErrorCall, try)
 import Control.Monad (forM_, unless)
 #ifdef GSTORABLE_SUMTYPES
@@ -391,6 +392,17 @@ checkPairs =
     expect (90 :: Word8) =<< peekByteOff p 4
     expect other =<< gpeekByteOff p 2
 
+-- Each range contains distinct bytes. A baked-in interpreter address
+-- can select the wrong byte even if a round trip happens to succeed.
+checkAddresses :: IO ()
+checkAddresses = allocaBytesAligned 264 4 $ \p -> do
+  forM_ [0..259] $ \i -> pokeByteOff p (i + 2) (fromIntegral i :: Word8)
+  let value = Addressed (fromIntegral firstSlot) (fromIntegral (132 + secondSlot))
+  expect value =<< gpeekByteOff p 2
+  gpokeByteOff p 2 (Addressed 43 57)
+  expect (43 :: Word8) =<< peekByteOff p (2 + firstSlot)
+  expect (57 :: Word8) =<< peekByteOff p (2 + 132 + secondSlot)
+
 checkIndices :: IO ()
 checkIndices = do
   expect 0 (paddedStart [])
@@ -598,6 +610,7 @@ main = do
   checkSmall
   checkPairs
   checkIndices
+  checkAddresses
   checkWide
   checkProducts
   checkLocal

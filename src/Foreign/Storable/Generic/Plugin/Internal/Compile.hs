@@ -571,7 +571,23 @@ offsetLookup scope (i, list, ix, rebuild) = do
         call = foldr Let raw [NonRec v l | IndexString v l <- scope, v `elemVarSet` free]
     guard (closed call && returns intTyCon call)
     guard (exprOkForSpeculation index || (profiledIndex index && not (hasCoverage list)))
+    guard (not (addressInIndex index))
     return (i, call)
+
+-- An address can differ between the interpreter and the executable,
+-- even when GHC can safely speculate on the arithmetic. Check only
+-- the index. The indexer's error call stack can contain strings too.
+addressInIndex :: CoreExpr -> Bool
+addressInIndex e@Lit{} = returns addrPrimTyCon e
+addressInIndex e@Var{} = returns addrPrimTyCon e
+addressInIndex (App a b) = addressInIndex a || addressInIndex b
+addressInIndex (Let b e) = any addressInIndex (getExprsBind b) || addressInIndex e
+addressInIndex (Case e _ _ alts) =
+    addressInIndex e || or [addressInIndex rhs | Alt _ _ rhs <- alts]
+addressInIndex (Lam _ e) = addressInIndex e
+addressInIndex (Cast e _) = addressInIndex e
+addressInIndex (Tick _ e) = addressInIndex e
+addressInIndex _ = False
 
 -- A shared index can depend on an already unboxed field count.
 indexOperand :: [OffsetScope] -> CoreExpr -> CoreExpr
@@ -1011,7 +1027,7 @@ rewriteOffsets known expand visitHelper changed initial root = go initial root
         -- count locally. Substitute it in the evaluator copy only.
         , let arg = indexOperand scope (expand scrut)
         , (isInput x && safeIndexInput arg) || inlinedArity arg
-        , closed arg
+        , closed arg, not (addressInIndex arg)
         -- A newly exposed field count could erase coverage on the
         -- literal fields of a handwritten list in this continuation.
         , not (covered && hasCount arg) = do
