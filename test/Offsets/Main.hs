@@ -19,9 +19,10 @@ import Foreign.Marshal.Utils (fillBytes)
 import Foreign.Ptr (Ptr, plusPtr)
 import Foreign.Storable.Generic (GStorable (..), Storable (..))
 import Foreign.Storable.Generic.Tools (calcAlignment, calcOffsets)
+import Foreign.Storable.Generic.Tools.TypeFuns (sumArity)
 import Fallback (Late(..))
 import GHC.Exts (inline)
-import GHC.Generics (Generic)
+import GHC.Generics (Generic, Rep)
 import GHC.TypeLits (Nat)
 import Layout hiding (galignment)
 import qualified Layout
@@ -114,6 +115,16 @@ runtimeIndex i = unsafePerformIO $ do
   running <- lookupEnv "DERIVE_STORABLE_PLUGIN_STATIC_SIZE"
   return (if running == Just "1" then i else 0)
 
+-- Choose a count distinct from the other KnownNat dictionaries here so
+-- GHC 8.2 and 8.4 inline the conversion instead of sharing the count.
+data Day = Mon | Tue | Wed | Thu | Fri | Sat | Sun deriving Generic
+
+-- The opaque operand can end up inside that conversion. The correct
+-- index is one. Evaluating it too early would select byte seven.
+{-# NOINLINE guardedCount #-}
+guardedCount :: Int
+guardedCount = sumArity (undefined :: Rep Day ()) - runtimeIndex 6
+
 -- This traversal uses the head, tail and index just like (!!), but
 -- computes a new value when it reaches the selected element.
 {-# NOINLINE customWalk #-}
@@ -205,7 +216,8 @@ instance GStorable Guarded where
                             in inline (!!) dynamic (if ix == 0 then other !! 0 else dynamic !! 0 + 1)
               | off == 15 = guardedIndex (fromIntegral off)
               | off == 16 = sharedIndex
-              | otherwise = validDelta (off - 17)
+              | off == 17 = calcOffsets (replicate 8 (1, 1)) !! guardedCount
+              | otherwise = validDelta (off - 18)
         other = calcOffsets [(off, 1), (3, 1)]
         dynamic = calcOffsets [(1, 1), (off, 1)]
         -- The byte offset follows the index and the pointer.
@@ -384,9 +396,9 @@ checkIndices = do
   expect 0 (paddedStart [])
   expect 4 (paddedStart [3])
   expect 3 (selectedEnd [3, 5])
-  allocaBytesAligned 20 4 $ \p -> do
-    forM_ [1..17] $ \off -> do
-      fillBytes p 0x5a 20
+  allocaBytesAligned 28 4 $ \p -> do
+    forM_ [1..18] $ \off -> do
+      fillBytes p 0x5a 28
       let value = Guarded (fromIntegral off)
       gpokeByteOff p off value
       expect value =<< gpeekByteOff p off

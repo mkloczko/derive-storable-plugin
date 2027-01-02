@@ -19,11 +19,14 @@ newtype LastByte = LastByte Word8 deriving (Eq, Show)
 lastTag :: Int
 lastTag = sumArity (undefined :: Rep Tag ()) - 1
 
+{-# NOINLINE writeSlot #-}
+writeSlot :: Int
+writeSlot = calcOffsets [(1, 1), (1, 1)] !! (sumArity (undefined :: Rep Tag ()) - 1)
+
 instance GStorable LastByte where
   gsizeOf _ = sumArity (undefined :: Rep Tag ())
   galignment _ = 1
   gpeekByteOff p off =
     LastByte <$> peekByteOff p (off + calcOffsets [(1, 1), (1, 1)] !! lastTag)
   gpokeByteOff p off (LastByte x) =
-    let tag = sumArity (undefined :: Rep Tag ()) - 1
-    in pokeByteOff p (off + calcOffsets [(1, 1), (1, 1)] !! tag) x
+    pokeByteOff p (off + writeSlot) x

@@ -873,12 +873,29 @@ profiledIndex = profiled . untick
 inlinedArity :: CoreExpr -> Bool
 #if !MIN_VERSION_GLASGOW_HASKELL(8,6,0,0)
 inlinedArity (Tick t e) | not (tickishCounts t) = inlinedArity e
-inlinedArity e@(Case (Lit (LitInteger n _)) _ _ _) =
-    let countTick (ProfNote cc _ _) = isCountCentre cc
-        countTick t = not (tickishCounts t)
-        ids = getIdsExpr (stripTicksE countTick e)
-        uses name = any (fromModule "GHC.Integer.Type" [name]) ids
-    in n >= 0 && uses "wordToInteger" && uses "integerToInt"
+inlinedArity (Case (Lit (LitInteger n _)) _ _ (Alt (DataAlt box) [_] path : _))
+    | n >= 0, n <= toInteger (maxBound :: Int)
+    , fromModule "GHC.Integer.Type" ["S#"] (dataConWorkId box)
+    = uses "wordToInteger" && uses "integerToInt" && countExpr body
+  where
+    body = stripTicksE countTick path
+    countTick (ProfNote cc _ _) = isCountCentre cc
+    countTick t = not (tickishCounts t)
+    uses name = any (fromModule "GHC.Integer.Type" [name]) (getIdsExpr body)
+
+    -- Only S# is reachable for a small nonnegative literal. Case-of-case
+    -- can move arbitrary index code into that branch, so check the whole
+    -- continuation before evaluating it, including any shared operands.
+    countExpr (Var i) = isLocalId i || i == dataConWorkId intDataCon ||
+        fromModule "GHC.Integer.Type" ["wordToInteger", "integerToInt"] i ||
+        fromModule "GHC.Prim" [">=#", "tagToEnum#", "int2Word#", "-#", "+#"] i
+    countExpr Lit{} = True
+    countExpr Type{} = True
+    countExpr (App a b) = countExpr a && countExpr b
+    countExpr (Let (NonRec _ x) e) = countExpr x && countExpr e
+    countExpr (Case (Var i) _ _ []) = fromModule "GHC.Natural" ["underflowError"] i
+    countExpr (Case x _ _ alts) = countExpr x && and [countExpr e | Alt _ _ e <- alts]
+    countExpr _ = False
 -- A sum tag can guard two lookups whose indices become identical
 -- after expanding floated field counts. Recognise the boxed arity
 -- directly, independently of whether it is still an index input.
