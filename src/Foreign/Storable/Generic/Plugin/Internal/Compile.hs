@@ -641,14 +641,15 @@ selector scope = snd . indexInfo scope
 -- Case-of-case can turn a conditional index into a choice between
 -- lookups, possibly followed by unboxing the selected offset. If the
 -- index is the same in every branch, the condition only selects a
--- list. An offset used in that condition can still be folded.
+-- list. An offset used in that condition can still be folded. If only
+-- some branches perform a lookup, the condition can be its index guard.
 choosesIndex :: [OffsetScope] -> VarSet -> [Alt Id] -> Bool
-choosesIndex scope inputs alts@(_:_:_) = case traverse lookupBranch alts of
-    Just ((ix, table, local) : rest) ->
+choosesIndex scope inputs alts@(_:_:_) = case map lookupBranch alts of
+    Just (ix, table, local) : rest ->
         let first = extendCoreMap emptyCoreMap ix ()
             differs (i, t, bound) = bound || t /= table || isNothing (lookupCoreMap first i)
-        in local || any differs rest
-    _ -> False
+        in local || any (maybe True differs) rest
+    rest -> any isJust rest
   where
     lookupBranch (Alt _ xs rhs) = do
         (ix, nested) <- lookupResult (stripTicksE (const True) rhs)
@@ -664,6 +665,9 @@ choosesIndex scope inputs alts@(_:_:_) = case traverse lookupBranch alts of
     -- as well, since it can have a different index of its own.
     lookupResult e
         | Just (_, _, ix, _) <- lookupParts scope e = Just (literal ix, False)
+    -- A join point can take the chosen index into a shared lookup.
+    lookupResult (App f ix)
+        | Just IndexSelector{} <- lookupScope scope f, intOperand ix = Just (literal ix, False)
     lookupResult (Cast e _) = lookupResult e
     lookupResult (Let b e) = do
         (ix, nested) <- lookupResult e
@@ -722,6 +726,16 @@ choosesIndex scope inputs alts@(_:_:_) = case traverse lookupBranch alts of
         , box == dataConWorkId intDataCon = arg
     literal e = e
 choosesIndex _ _ _ = False
+
+-- A tag read from memory is already a runtime value. Its address and
+-- the state token sequencing earlier reads are not index calculations.
+-- Other IO actions, including evaluate, can compute the index itself.
+readsFromAddress :: CoreExpr -> Bool
+readsFromAddress e
+    | (Var f, _, _) <- collectArgsTicks (const True) e, isJust (isPrimOpId_maybe f)
+    = let name = occNameString (getOccName (varName f))
+      in "read" `isPrefixOf` name && "OffAddr#" `isSuffixOf` name
+    | otherwise = False
 
 -- Collect both the index dependencies and whether the expression is a
 -- selector in one traversal. A lambda can be a selector if its argument
@@ -784,7 +798,7 @@ indexInfo scope = collect
         condition | choosesIndex scope branches alts = exprFreeVars e
                   | otherwise = emptyVarSet
         branch (Alt _ xs rhs)
-            | any (`elemVarSet` uses) (b : xs) = uses `unionVarSet` exprFreeVars e
+            | any (`elemVarSet` uses) (b : xs), not (readsFromAddress e) = uses `unionVarSet` exprFreeVars e
             | otherwise = uses
           where uses = inputs rhs
     collect _ = (emptyVarSet, False)
@@ -1064,7 +1078,7 @@ rewriteOffsets known expand visitHelper changed initial root = go initial root
         -- GHC reuses uniques in disjoint alternatives and subexpressions.
         -- An index in one can share the unique of a lookup result in
         -- another. Confirm that there is an index use in this continuation.
-        keep = any usesInput alts || choosesIndex scope inputs alts
+        keep = (not (readsFromAddress scrut) && any usesInput alts) || choosesIndex scope inputs alts
         usesInput (Alt _ xs rhs) = any (\i -> isInput i && i `elemVarSet` uses) (b : xs)
           where uses = indexInputs scope (stripTicksE (const True) (expand rhs))
         descend = (\s -> Case s b t) <$> (if keep then pure scrut else go scope scrut)

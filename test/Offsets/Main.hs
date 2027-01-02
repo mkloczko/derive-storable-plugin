@@ -6,7 +6,7 @@
 module Main where
 
 import AddressIndex (Addressed(..), firstSlot, secondSlot)
-import Control.Exception (ErrorCall, try)
+import Control.Exception (ErrorCall, evaluate, try)
 import Control.Monad (forM_, unless)
 #ifdef GSTORABLE_SUMTYPES
 import Counts (LastByte(..), LastOfPairs(..))
@@ -79,6 +79,11 @@ instance GStorable WithImported
 -- A local generic method can refer to the same nested layout directly.
 data WithExternal = WithExternal NestedExternal ExternalBox deriving (Eq, Show, Generic)
 instance GStorable WithExternal
+
+#ifdef GSTORABLE_SUMTYPES
+data WithSum = WithSum ImportedField ExternalSum Word32 deriving (Eq, Show, Generic)
+instance GStorable WithSum
+#endif
 
 -- Specialising a polymorphic caller in this module can put Imported's
 -- methods in a recursive group on GHC 9.4 and earlier.
@@ -182,6 +187,11 @@ newtype Guarded = Guarded Word8 deriving (Eq, Show)
 instance GStorable Guarded where
   gsizeOf _ = 2
   galignment _ = 1
+  -- An IO result can still be a computed index, unlike a tag read
+  -- directly from memory. Its computation must remain in the program.
+  gpeekByteOff p 21 = do
+    ix <- evaluate (calcOffsets [(runtimeIndex 1, 1), (13, 1)] !! 1)
+    Guarded <$> peekByteOff p (21 + ([0, 1] !! ix))
   gpeekByteOff p off =
     let offsets = calcOffsets [(1, 1), (1, 1)]
         delta | off == 0 = calcOffsets [(1, 1)] !! 3
@@ -218,7 +228,13 @@ instance GStorable Guarded where
               | off == 15 = guardedIndex (fromIntegral off)
               | off == 16 = sharedIndex
               | off == 17 = calcOffsets (replicate 8 (1, 1)) !! guardedCount
-              | otherwise = validDelta (off - 18)
+              -- The other branch can be a literal or the negative-index
+              -- error after GHC inlines the lookup.
+              | off == 18 = let ix = calcOffsets [(runtimeIndex 1, 1), (10, 1)] !! 1
+                            in if ix == 0 then 0 else dynamic !! 1
+              | off == 19 = let ix = calcOffsets [(runtimeIndex 1, 1), (11, 1)] !! 1
+                            in inline (!!) dynamic (if ix == 0 then -1 else 1)
+              | otherwise = validDelta (off - 20)
         other = calcOffsets [(off, 1), (3, 1)]
         dynamic = calcOffsets [(1, 1), (off, 1)]
         -- The byte offset follows the index and the pointer.
@@ -228,7 +244,7 @@ instance GStorable Guarded where
   gpokeByteOff p off (Guarded x) = pokeByteOff p (off + 1) x
 
 -- A dynamic tag selects two static offsets and one dynamic offset.
-data Selected = Selected Word8 Word8 deriving (Eq, Show)
+data Selected = Selected Word8 Word8 Word8 deriving (Eq, Show)
 
 -- This is a separate recursive top-level worker on older GHCs.
 selectedOffset :: Word8 -> Int
@@ -253,6 +269,8 @@ instance GStorable Selected where
   gsizeOf _ = 7
   galignment _ = 1
   gpeekByteOff p off = do
+    -- This static read precedes a runtime tag used as an index.
+    x <- peekByteOff p (off + calcOffsets [(staticSize, 1), (1, 1)] !! 1)
     tag <- peekByteOff p off
     let wide = calcOffsets [(staticSize + 3, 1), (1, 1)] !! 1
         -- Keep the index inside a list element lazy too.
@@ -264,9 +282,10 @@ instance GStorable Selected where
         -- The two copies of the inner table can float separately.
         field | wide == 4 = reverse fields !! ([0, 1, 2] !! fromIntegral tag)
               | otherwise = fields !! ([0, 1, 2] !! fromIntegral tag)
-    Selected tag <$> peekByteOff p (off + field)
-  gpokeByteOff _ _ (Selected tag _) | tag > 2 = fail "invalid tag"
-  gpokeByteOff p off (Selected tag x) = do
+    Selected x tag <$> peekByteOff p (off + field)
+  gpokeByteOff _ _ (Selected _ tag _) | tag > 2 = fail "invalid tag"
+  gpokeByteOff p off (Selected first tag x) = do
+    pokeByteOff p (off + 1) first
     pokeByteOff p off tag
     -- Decoding the tag changes only the list. GHC can also float
     -- out two different bindings for the same zero.
@@ -357,7 +376,7 @@ checkIdentity = checkRoundTrip :: Ptr IdentityPair -> Int -> (Int, Int) -> Ident
 checkSmall :: IO ()
 checkSmall =
   allocaBytesAligned 8 4 $ \p -> do
-    forM_ [Selected 0 51, Selected 1 73, Selected 2 98] $ \x -> do
+    forM_ [Selected 11 0 51, Selected 13 1 73, Selected 17 2 98] $ \x -> do
       fillBytes p 0x5a 8
       gpokeByteOff p 1 x
       expect x =<< gpeekByteOff p 1
@@ -412,7 +431,7 @@ checkIndices = do
   expect 4 (paddedStart [3])
   expect 3 (selectedEnd [3, 5])
   allocaBytesAligned 28 4 $ \p -> do
-    forM_ [1..18] $ \off -> do
+    forM_ [1..21] $ \off -> do
       fillBytes p 0x5a 28
       let value = Guarded (fromIntegral off)
       gpokeByteOff p off value
@@ -571,6 +590,14 @@ checkImports =
     expect (6 :: Word8) =<< peekByteOff p (off + 8)
     expect (8 :: Word8) =<< peekByteOff p (off + 12)
     expect (0x5a :: Word8) =<< peekByteOff p (off + 16)
+
+#ifdef GSTORABLE_SUMTYPES
+    -- Reading the sum tag must not prevent folding the field before it.
+    forM_ [Small 75, Large 400 21] $ \s -> do
+      checkRoundTrip p off (20, 4) (WithSum (ImportedField 17) s 991)
+      expect (17 :: Word32) =<< peekByteOff p off
+      expect (991 :: Word32) =<< peekByteOff p (off + 16)
+#endif
 
     let special = ImportedSpecial (ExternalPair (ImportedField 42) 6)
     checkRoundTrip p off (8, 4) special

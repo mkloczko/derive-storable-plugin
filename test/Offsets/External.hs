@@ -1,10 +1,13 @@
-{-# LANGUAGE DeriveAnyClass, DeriveGeneric, FlexibleInstances #-}
+{-# LANGUAGE CPP, DeriveAnyClass, DeriveGeneric, FlexibleInstances #-}
 {-# LANGUAGE DerivingStrategies, GeneralizedNewtypeDeriving, MagicHash #-}
 -- Compile these records without the plugin. The instances in Main
 -- must simplify the imported methods themselves.
 module External
     ( External(..), ExternalBox(..), ImportedField(..), NestedExternal(..)
     , Request(..), Envelope(..), ExternalPair(..), fieldAlignment, importedSlot
+#ifdef GSTORABLE_SUMTYPES
+    , ExternalSum(..)
+#endif
     ) where
 
 import Data.Functor.Identity (Identity)
@@ -36,6 +39,10 @@ instance Storable ImportedField where
   pokeByteOff p off (ImportedField x) = pokeByteOff p off x
 
 data External = External ImportedField Word8 deriving (Eq, Show, Generic, GStorable)
+
+#ifdef GSTORABLE_SUMTYPES
+data ExternalSum = Small Word8 | Large Word32 Word8 deriving (Eq, Show, Generic, GStorable)
+#endif
 
 -- GHC can rename the exported INLINE method to this alias.
 fieldAlignment :: External -> Int
