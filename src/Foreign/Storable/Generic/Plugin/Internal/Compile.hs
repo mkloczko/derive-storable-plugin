@@ -808,27 +808,35 @@ payloadLayout known e
 -- 8.4 can leave boxed field and constructor counts from KnownNat workers.
 safeIndexInput :: CoreExpr -> Bool
 #if !MIN_VERSION_GLASGOW_HASKELL(8,6,0,0)
--- A wide record can combine several boxed counts before a lookup.
+-- A lookup can combine several field counts or subtract from a
+-- constructor count to select the last entry.
+safeIndexInput (Tick t e) | not (tickishCounts t) = safeIndexInput e
 safeIndexInput (Case arg _ _ [Alt (DataAlt box) [_] e])
     | box == intDataCon = safeIndexInput arg && safeIndexInput e
 safeIndexInput (Case arg _ _ [Alt DEFAULT [] e])
-    | (Var f, _) <- collectArgs arg
-    , fromModule "Foreign.Storable.Generic.Tools.TypeFuns" ["$wnoFields"] f
-    = safeIndexInput e
+    | countWorker arg = safeIndexInput e
 #endif
 safeIndexInput e = safeIndex e
 
--- Profiling can leave the library's noFields cost centre on a
--- literal or a boxed subtraction. Keep other ticks, including HPC
--- counters, on the ordinary path.
+#if !MIN_VERSION_GLASGOW_HASKELL(8,6,0,0)
+countWorker :: CoreExpr -> Bool
+countWorker arg
+    | (Var f, _) <- collectArgs (untick arg) =
+        fromModule "Foreign.Storable.Generic.Tools.TypeFuns" ["$wnoFields", "$wsumArity"] f
+    | otherwise = False
+#endif
+
+-- Profiling can leave a field or constructor count cost centre
+-- on a literal or a boxed subtraction. Keep other ticks, including
+-- HPC counters, on the ordinary path.
 isCountCentre :: CostCentre -> Bool
 isCountCentre cc@NormalCC{} =
-    cc_name cc == fsLit "noFields" &&
+    cc_name cc `elem` [fsLit "noFields", fsLit "sumArity"] &&
     moduleNameString (moduleName (cc_mod cc)) == "Foreign.Storable.Generic.Tools.TypeFuns"
 isCountCentre _ = False
 
-fieldCount :: CoreExpr -> Maybe CoreExpr
-fieldCount e
+profiledCount :: CoreExpr -> Maybe CoreExpr
+profiledCount e
     | Tick (ProfNote cc _ _) arg <- untick e, isCountCentre cc = Just (untick arg)
     | otherwise = Nothing
 
@@ -851,11 +859,11 @@ profiledIndex :: CoreExpr -> Bool
 profiledIndex = profiled . untick
   where
     profiled (Case arg _ _ [Alt DEFAULT [] body])
-        | Just (Lit _) <- fieldCount arg = safeIndex body
+        | Just (Lit _) <- profiledCount arg = safeIndex body
     profiled (Case arg _ _ [Alt (DataAlt box) [_] body])
         | box == intDataCon = profiled (untick arg) && safeIndex body
     profiled arg
-        | Just (App (Var box) n) <- fieldCount arg
+        | Just (App (Var box) n) <- profiledCount arg
         , box == dataConWorkId intDataCon = exprOkForSpeculation n
         | otherwise = False
 
@@ -864,9 +872,10 @@ profiledIndex = profiled . untick
 -- It can also occur under a subtraction of two constructor counts.
 inlinedArity :: CoreExpr -> Bool
 #if !MIN_VERSION_GLASGOW_HASKELL(8,6,0,0)
+inlinedArity (Tick t e) | not (tickishCounts t) = inlinedArity e
 inlinedArity e@(Case (Lit (LitInteger n _)) _ _ _) =
     let countTick (ProfNote cc _ _) = isCountCentre cc
-        countTick _ = False
+        countTick t = not (tickishCounts t)
         ids = getIdsExpr (stripTicksE countTick e)
         uses name = any (fromModule "GHC.Integer.Type" [name]) ids
     in n >= 0 && uses "wordToInteger" && uses "integerToInt"
@@ -876,7 +885,7 @@ inlinedArity e@(Case (Lit (LitInteger n _)) _ _ _) =
 inlinedArity (Case arg b _ [Alt DEFAULT [] e])
     | (Var f, _) <- collectArgs arg
     , fromModule "Foreign.Storable.Generic.Tools.TypeFuns" ["$wsumArity"] f
-    = case e of
+    = case untick e of
         App (Var box) (Var v) -> box == dataConWorkId intDataCon && v == b
         _ -> inlinedArity e
 #endif
@@ -950,9 +959,24 @@ rewriteOffsets known expand visitHelper changed initial root = go initial root
         pairs' <- traverse (\(i, rhs) -> (,) i <$> go scope rhs) pairs
         Let (Rec pairs') <$> go (loopScope b scope) e
     go scope (Case scrut b t alts)
+#if !MIN_VERSION_GLASGOW_HASKELL(8,6,0,0)
+        -- GHC can unbox a count directly before the lookup. Only
+        -- evaluate the closed count, leaving the index arithmetic
+        -- to the same checks as a separately boxed input.
+        | [Alt DEFAULT [] body] <- alts, isInput b
+        , let arg = expand scrut
+        , countWorker arg, returns intPrimTyCon arg, closed arg = do
+            value <- exprToIntVal b (App (Var (dataConWorkId intDataCon)) arg)
+            case value of
+                Left _ -> descend
+                Right val -> do
+                    changed
+                    body' <- go (val : scope) body
+                    pure (Case (getScopeExpr val) b t [Alt DEFAULT [] body'])
+#endif
         -- The count may already have been evaluated outside the lookup.
         -- Inlining a profiled method can stack its own ticks on
-        -- noFields. Retain the whole scrutinee and use the literal
+        -- a count. Retain the whole scrutinee and use the literal
         -- only to evaluate the lookup.
         | [Alt DEFAULT [] body] <- alts, isInput b
         , n@(Lit _) <- stripTicksTopE (const True) scrut

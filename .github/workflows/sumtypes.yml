@@ -41,11 +41,11 @@ jobs:
             ghc-options: -dcore-lint -g
           PROJECT
           cabal test all --flags=+sumtypes --test-show-details=direct
-      - name: Check for runtime layout calls in the derived instances
+      - name: Check for runtime layout calls in derived instances and tag lookups
         run: |
           object=$(find dist-newstyle -path '*/offsets-tmp/Layout.o' -print -quit)
           test -n "$object"
-          nm -u "$object" > layout-symbols.txt
+          nm -u "$object" "${object%/*}/Counts.o" > layout-symbols.txt
           if grep -E 'calc(Size|Offsets|Alignment)|[nN]oFields|[sS]umArity' layout-symbols.txt; then
             exit 1
           fi

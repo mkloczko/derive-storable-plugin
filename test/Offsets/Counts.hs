@@ -1,0 +1,29 @@
+{-# LANGUAGE DeriveGeneric, TypeFamilies #-}
+{-# OPTIONS_GHC -fplugin=Foreign.Storable.Generic.Plugin #-}
+{-# OPTIONS_GHC -fplugin-opt=Foreign.Storable.Generic.Plugin:-crash #-}
+module Counts (LastByte(..)) where
+
+import Data.Word (Word8)
+import Foreign.Storable.Generic (GStorable(..), Storable(..))
+import Foreign.Storable.Generic.Tools (calcOffsets)
+import Foreign.Storable.Generic.Tools.TypeFuns (sumArity)
+import GHC.Generics (Generic, Rep)
+
+-- A one-byte slot per constructor, indexed by the final tag.
+data Tag = First | Last deriving Generic
+newtype LastByte = LastByte Word8 deriving (Eq, Show)
+
+-- Keep the read index boxed. The write lets GHC unbox the same
+-- count directly before the lookup.
+{-# NOINLINE lastTag #-}
+lastTag :: Int
+lastTag = sumArity (undefined :: Rep Tag ()) - 1
+
+instance GStorable LastByte where
+  gsizeOf _ = sumArity (undefined :: Rep Tag ())
+  galignment _ = 1
+  gpeekByteOff p off =
+    LastByte <$> peekByteOff p (off + calcOffsets [(1, 1), (1, 1)] !! lastTag)
+  gpokeByteOff p off (LastByte x) =
+    let tag = sumArity (undefined :: Rep Tag ()) - 1
+    in pokeByteOff p (off + calcOffsets [(1, 1), (1, 1)] !! tag) x
