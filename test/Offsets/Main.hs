@@ -164,6 +164,11 @@ chooseDelta = (calcOffsets [(1, 1), (1, 1)] !!)
 selectFrom :: [Int] -> Int -> Int
 selectFrom xs = inline (!!) xs
 
+-- A second helper can pass the index on to a shared selector.
+{-# NOINLINE nextDelta #-}
+nextDelta :: Int -> Int
+nextDelta i = selectFrom [0, 0, 1] (i + 1)
+
 {-# NOINLINE combineOffsets #-}
 combineOffsets :: (Int -> Int) -> Int -> Int
 combineOffsets get i = get i + 2 * get (1 - i)
@@ -189,9 +194,9 @@ instance GStorable Guarded where
   galignment _ = 1
   -- An IO result can still be a computed index, unlike a tag read
   -- directly from memory. Its computation must remain in the program.
-  gpeekByteOff p 21 = do
+  gpeekByteOff p 22 = do
     ix <- evaluate (calcOffsets [(runtimeIndex 1, 1), (13, 1)] !! 1)
-    Guarded <$> peekByteOff p (21 + ([0, 1] !! ix))
+    Guarded <$> peekByteOff p (22 + ([0, 1] !! ix))
   gpeekByteOff p off =
     let offsets = calcOffsets [(1, 1), (1, 1)]
         delta | off == 0 = calcOffsets [(1, 1)] !! 3
@@ -234,7 +239,8 @@ instance GStorable Guarded where
                             in if ix == 0 then 0 else dynamic !! 1
               | off == 19 = let ix = calcOffsets [(runtimeIndex 1, 1), (11, 1)] !! 1
                             in inline (!!) dynamic (if ix == 0 then -1 else 1)
-              | otherwise = validDelta (off - 20)
+              | off == 20 = nextDelta (calcOffsets [(runtimeIndex 1, 1), (12, 1)] !! 1)
+              | otherwise = validDelta (off - 21)
         other = calcOffsets [(off, 1), (3, 1)]
         dynamic = calcOffsets [(1, 1), (off, 1)]
         -- The byte offset follows the index and the pointer.
@@ -431,7 +437,7 @@ checkIndices = do
   expect 4 (paddedStart [3])
   expect 3 (selectedEnd [3, 5])
   allocaBytesAligned 28 4 $ \p -> do
-    forM_ [1..21] $ \off -> do
+    forM_ [1..22] $ \off -> do
       fillBytes p 0x5a 28
       let value = Guarded (fromIntegral off)
       gpokeByteOff p off value

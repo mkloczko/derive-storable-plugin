@@ -50,6 +50,18 @@ jobs:
             exit 1
           fi
           echo 'Static layout checks passed'
+      - name: Compile a client with shared helpers
+        if: matrix.ghc == '9.14.2'
+        run: |
+          mkdir -p dist-shared
+          cabal exec --flags=+sumtypes -- timeout --kill-after=5s 90s \
+            ghc -O2 -fforce-recomp -dcore-lint -outputdir dist-shared \
+            -package derive-storable -package derive-storable-plugin \
+            -fplugin=Foreign.Storable.Generic.Plugin \
+            -fplugin-opt=Foreign.Storable.Generic.Plugin:-crash \
+            test/Shared/Main.hs -o dist-shared/check +RTS -M1G -RTS
+          dist-shared/check
+          echo 'Shared helpers passed'
       - name: Test profiled field counts and imported layouts
         if: startsWith(matrix.ghc, '9.')
         run: |

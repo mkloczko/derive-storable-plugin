@@ -63,7 +63,7 @@ import GHC.Core (Bind(..),Expr(..), CoreExpr, CoreBind, CoreProgram, Alt(..), Al
 import GHC.Types.Literal (Literal(..))
 import GHC.Builtin.PrimOps (PrimOp(IntSubOp))
 import GHC.Types.Id      (isPrimOpId_maybe, isDataConWorkId, isLocalId, isGlobalId, setIdInfo, Id)
-import GHC.Types.Id.Info (IdInfo(..), setUnfoldingInfo, unfoldingInfo)
+import GHC.Types.Id.Info (IdInfo(..), vanillaIdInfo, setUnfoldingInfo, unfoldingInfo)
 import GHC.Types.Var             (Var(..))
 import GHC.Types.Name            (getOccName,mkOccName,getSrcSpan)
 import GHC.Types.Name.Occurrence (OccName(..), occNameString)
@@ -110,7 +110,7 @@ import CoreSyn (Bind(..),Expr(..), CoreExpr, CoreBind, CoreProgram, Alt, AltCon(
 import Literal (Literal(..))
 import PrimOp (PrimOp(IntSubOp))
 import Id  (isPrimOpId_maybe, isDataConWorkId, isLocalId, isGlobalId, setIdInfo, Id)
-import IdInfo (IdInfo(..), setUnfoldingInfo)
+import IdInfo (IdInfo(..), vanillaIdInfo, setUnfoldingInfo)
 import Var (Var(..))
 import Name (getOccName,mkOccName,getSrcSpan)
 import OccName (OccName(..), occNameString)
@@ -572,9 +572,11 @@ offsetLookup scope (i, list, ix, rebuild) = do
         -- given to the interpreter without changing the runtime scope.
         free = exprFreeVars raw
         call = foldr Let raw [NonRec v l | IndexString v l <- scope, v `elemVarSet` free]
-    guard (closed call && returns intTyCon call)
+    -- Reject an opaque index before forcing the expanded call to scan
+    -- its free variables. It can refer to a large shared calculation.
     guard (exprOkForSpeculation index || (profiledIndex index && not (hasCoverage list)))
     guard (stableIndex index)
+    guard (closed call && returns intTyCon call)
     return (i, call)
 
 -- Speculation only tells us it is safe to evaluate an expression.
@@ -986,12 +988,11 @@ rewriteOffsets :: (CoreExpr -> Bool) -> (CoreExpr -> CoreExpr) -> (Id -> CoreM (
                -> [OffsetScope] -> CoreExpr -> CoreM CoreExpr
 rewriteOffsets known expand visitHelper changed initial root = go initial root
   where
-    -- Only the dependency scan looks through counting ticks. In an HPC
-    -- build a tick on a shared offsets list can hide the outer lookup.
-    -- Keep its index lazy even when we cannot fold that lookup.
-    expanded = expand root
-    inputs = indexInputs initial (stripTicksE (const True) expanded)
-    covered = hasCoverage expanded
+    -- Scan each helper at its definition. Expanding shared helpers here
+    -- would duplicate a whole subtree at each call. Look through ticks
+    -- for dependencies, since an HPC tick can hide a dynamic lookup.
+    inputs = indexInputs initial (stripTicksE (const True) root)
+    covered = hasCoverage root
 
     go :: [OffsetScope] -> CoreExpr -> CoreM CoreExpr
     go _ e@(Var i) = do
@@ -1006,7 +1007,7 @@ rewriteOffsets known expand visitHelper changed initial root = go initial root
     go scope e@(App a b)
         -- Counting ticks can hide a partially applied (!!).
         -- Keep the argument opaque even when we cannot fold the call.
-        | intOperand b, selector scope (stripTicksE (const True) (expand a)) = visitList scope e
+        | intOperand b, selector scope (stripTicksE (const True) a) = visitList scope e
         | Just (i, call, result) <- payloadLayout known (expand e) = foldInt e i call result
         | otherwise = App <$> go scope a <*> go scope b
     go scope (Cast e c) = (\x -> Cast x c) <$> go scope e
@@ -1080,7 +1081,7 @@ rewriteOffsets known expand visitHelper changed initial root = go initial root
         -- another. Confirm that there is an index use in this continuation.
         keep = (not (readsFromAddress scrut) && any usesInput alts) || choosesIndex scope inputs alts
         usesInput (Alt _ xs rhs) = any (\i -> isInput i && i `elemVarSet` uses) (b : xs)
-          where uses = indexInputs scope (stripTicksE (const True) (expand rhs))
+          where uses = indexInputs scope (stripTicksE (const True) rhs)
         descend = (\s -> Case s b t) <$> (if keep then pure scrut else go scope scrut)
                                     <*> traverse visit alts
         visit (Alt a xs rhs) = Alt a xs <$> go scope rhs
@@ -1194,10 +1195,11 @@ replaceIdsBind gstorable_bs other_bs (Rec    recs) = Rec $ map (\(id,e) -> (id,r
 -- | Rebind the entire recursive group locally. Top-level names can be
 -- exported or external. Put the original Ids in scope so GHC freshens the
 -- binders and consistently rewrites recursive calls and the result.
-localRec :: Id -> [(Id, CoreExpr)] -> CoreExpr
-localRec target pairs =
+localRec :: CoreExpr -> [(Id, CoreExpr)] -> CoreExpr
+localRec body [] = body
+localRec body pairs =
     let local i = setIdNotExported (localiseId i)
-        expr = Let (Rec [(local i, rhs) | (i, rhs) <- pairs]) (Var target)
+        expr = Let (Rec [(local i, rhs) | (i, rhs) <- pairs]) body
         scope = extendVarSetList (exprFreeVars expr) (map fst pairs)
     in substExpr
 #if !MIN_VERSION_GLASGOW_HASKELL(9,0,1,0)
@@ -1222,11 +1224,11 @@ replaceIds gstorable_bs other_bs e@(Var id)
     | isLocalId id
     , ([id_here],rest) <- partition (\x -> id `elem` (map fst x)) $ [bs | Rec bs <- gstorable_bs]
     = let gs = [b | b@(NonRec _ _) <- gstorable_bs] ++ map Rec rest
-      in localRec id [(i, replaceIds gs other_bs e') | (i,e') <- id_here]
+      in localRec (Var id) [(i, replaceIds gs other_bs e') | (i,e') <- id_here]
     | isLocalId id
     , ([id_here],rest) <- partition (\x -> id `elem` (map fst x)) $ [bs | Rec bs <- other_bs]
     = let os = [b | b@(NonRec _ _) <- other_bs] ++ map Rec rest
-      in localRec id [(i, replaceIds gstorable_bs os e') | (i,e') <- id_here]
+      in localRec (Var id) [(i, replaceIds gstorable_bs os e') | (i,e') <- id_here]
     -- If is a global id, or id was not found (local inside the expression) - leave it alone.
     | otherwise = e
 -- Replace on the left and right side of application.
@@ -1267,8 +1269,8 @@ compileGroupsWithRoots roots flags groups rest = do
     return (compiled ++ rights results)
   where
     -- Field types alone miss dependencies through Storable wrappers and
-    -- between methods of one instance. Expand helpers once, then order
-    -- methods by the local Ids actually referenced by their Core.
+    -- between methods of one instance. Follow references to shared
+    -- helpers without substituting their bodies just to find dependencies.
     (methods, recursive) = partition isNonRecBind (concat groups)
     scope = bindersOfBinds (rest ++ methods ++ recursive)
     helperBinds = flattenBinds rest
@@ -1276,26 +1278,47 @@ compileGroupsWithRoots roots flags groups rest = do
     -- Only follow helpers reachable from peek and poke. Unrelated
     -- callers can share a layout constant without making it an index.
     accessors = [(i, rhs) | NonRec i rhs <- methods, isOffsetMethod i]
-    reachable = transCloVarSet (dependencies (const True)) $
+    withHelpers = transCloVarSet (dependencies helpers (const True))
+    reachable = withHelpers $
         unionVarSets (mkVarSet (filter isOffsetMethod roots) : map (exprFreeVars . snd) accessors)
     called = [(i, rhs) | (i, rhs) <- helperBinds, i `elemVarSet` reachable]
     raw = [(i, stripTicksE (const True) rhs) | (i, rhs) <- accessors ++ called]
-    selectors = [IndexSelector i rhs | (i, rhs) <- raw, selector [] rhs]
+    -- An index can travel through several helpers before reaching (!!).
+    -- Classify their callers too, without expanding the shared bodies.
+    selectors = findSelectors [] raw
+    findSelectors known pending = case partition (selector known . snd) pending of
+        ([], _) -> known
+        (more, others) -> findSelectors (map (uncurry IndexSelector) more ++ known) others
     -- An inlined lookup can use a floated index again in its negative
     -- guard. Follow integer and Boolean aliases to keep the guard lazy.
-    floatedIndices = transCloVarSet (dependencies indexDependency) $
+    floatedIndices = transCloVarSet (dependencies helpers indexDependency) $
         unionVarSets [indexInputs selectors rhs | (_, rhs) <- raw]
     -- Only membership matters for this union.
-    dependencies keep ids = unionVarSets
+    dependencies env keep ids = unionVarSets
         [exprFreeVars rhs | i <- nonDetEltsUniqSet ids, isId i
-                          , Just rhs <- [lookupVarEnv helpers i], keep rhs]
-    prepared = [(b, rhs, exprFreeVars e)
-               | b <- methods
-               , let rhs = replaceIdsBind rest [] b
-               , NonRec _ e <- [rhs]]
+                          , Just rhs <- [lookupVarEnv env i], keep rhs]
+    prepared = [(b, replaceIdsBind shared [] b, withHelpers (exprFreeVars rhs))
+               | b@(NonRec _ rhs) <- methods]
+
+    -- The interpreter may need a whole chain of helper functions to
+    -- evaluate a field size. Keep each reachable function once in its
+    -- local binding group instead of copying it at every call site.
+    -- Follow only the bindings that we put in the group. Crossing an
+    -- intervening value would copy its dependencies again on substitution.
+    functions = [(i, e) | NonRec i e@(Lam x _) <- rest, isId x]
+    withFunctions = transCloVarSet (dependencies (mkVarEnv functions) (const True))
+    shared = map share rest
+    share (NonRec i (Lam x body)) | isId x =
+        let deps = withFunctions (exprFreeVars body)
+            -- The interpreter needs only the new local definitions.
+            -- Stable unfoldings can still refer to the original helpers.
+            needed = [(setIdInfo f vanillaIdInfo, rhs)
+                     | (f, rhs) <- functions, f `elemVarSet` deps]
+        in NonRec i (Lam x (localRec body needed))
+    share b = b
 
     -- Each dependency layer shares its set of static alignments.
-    rewriter done = rewriteOffsets known (replaceIds done rest)
+    rewriter done = rewriteOffsets known (replaceIds done shared)
       where
         known = knownAlignments
             [replaceIds done [] rhs | (NonRec i _, NonRec _ rhs, _) <- prepared
@@ -1327,7 +1350,7 @@ compileGroupsWithRoots roots flags groups rest = do
                 liftIO $ modifyIORef' edits (\(s, ids, bs) -> (extendVarSet s i, ids, bs))
                 changed <- liftIO $ newIORef False
                 rhs' <- rewrite (visit edits rewrite)
-                           (liftIO $ writeIORef changed True) [] rhs
+                           (liftIO $ writeIORef changed True) selectors rhs
                 update <- liftIO $ readIORef changed
                 -- A stable unfolding can still contain the original lookups
                 -- after they float into separate bindings. Refresh callers
@@ -1344,7 +1367,7 @@ compileGroupsWithRoots roots flags groups rest = do
     -- original binding as the fallback, including its unfolding.
     compile edits _ rewrite (original@(NonRec i rhs), _, _)
         | isOffsetMethod i = do
-            rhs' <- rewrite (visit edits rewrite) (return ()) [] rhs
+            rhs' <- rewrite (visit edits rewrite) (return ()) selectors rhs
             lintInScope scope original (replaceUnfoldingBind (NonRec i rhs'))
     compile _ done _ (original, expanded, deps) = do
         let b | isEmptyVarSet deps = expanded

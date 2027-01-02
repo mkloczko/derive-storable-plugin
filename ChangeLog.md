@@ -19,7 +19,9 @@
   Core dependencies, including wrapped fields and calls within one instance.
 * Keep shared definitions in scope when optimising reads and writes.
   Fold offsets in floated helpers without copying unrelated state into
-  the generated methods.
+  the generated methods. Preserve sharing between helper functions
+  when checking dependencies and evaluating layouts. Fold static reads
+  before runtime tags and keep conditional indices lazy.
 * Optimise concrete specialisations and local calls to handwritten methods.
   Report skipped polymorphic methods consistently. Recognise indexing
   loops under debug annotations and in join points.
